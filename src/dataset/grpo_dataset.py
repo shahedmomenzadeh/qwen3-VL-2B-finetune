@@ -21,9 +21,19 @@ from .data_utils import (
     get_qwen_multimodal_settings,
     get_video_info,
     llava_to_openai,
+    load_video_meta_cache,
+    lookup_video_meta,
     pad_sequence,
+    resolve_effective_nframes,
     use_default_system_message,
 )
+
+_PHASE_QTYPES = {
+    "boundary_detection",
+    "temporal_localization",
+    "timestamp_to_phase",
+    "contextual_phase_recognition",
+}
 
 
 class GRPODataset(Dataset):
@@ -63,6 +73,11 @@ class GRPODataset(Dataset):
         self.video_resized_h = data_args.video_resized_height
         self.fps = data_args.fps
         self.nframes = data_args.nframes
+        self.min_phase_nframes = getattr(data_args, "min_phase_nframes", None)
+        self.full_video_nframes = getattr(data_args, "full_video_nframes", None)
+        self.enforce_qwen3_pixel_align = bool(getattr(data_args, "enforce_qwen3_pixel_align", True))
+        self.task_adaptive_fps = bool(getattr(data_args, "task_adaptive_fps", True))
+        self.meta_cache = load_video_meta_cache(getattr(data_args, "video_meta_cache_path", None))
 
         self.model_type, self.image_patch_size, self.return_video_metadata = get_qwen_multimodal_settings(
             self.model_id
@@ -113,10 +128,31 @@ class GRPODataset(Dataset):
             if isinstance(video_files, str):
                 video_files = [video_files]
 
+            qtype_str = str(sources.get("question_type", ""))
+            is_phase = bool(sources.get("is_phase_task", False) or qtype_str.lower() in _PHASE_QTYPES)
+            effective_nframes = resolve_effective_nframes(
+                self.data_args.nframes,
+                source=str(sources.get("source", "")),
+                question_type=qtype_str,
+                is_phase_task=is_phase,
+                full_video_nframes=self.full_video_nframes,
+                min_phase_nframes=self.min_phase_nframes,
+                task_adaptive=self.task_adaptive_fps,
+            )
+
             videos = []
+            video_kwargs = {}
+            resolved_duration = sources.get("duration_sec")
             for video_file in video_files:
+                rel_video_file = video_file
                 if not os.path.exists(video_file) and not video_file.startswith("http"):
                     video_file = os.path.join(video_folder, video_file)
+                if resolved_duration is None:
+                    meta = lookup_video_meta(
+                        self.meta_cache, video_file, rel_path=rel_video_file, dataset_tag="grpo"
+                    )
+                    if meta and meta.get("duration_sec", 0.0) > 0:
+                        resolved_duration = float(meta["duration_sec"])
                 video_input, video_kwargs = get_video_info(
                     video_file,
                     self.video_min_pixel,
@@ -124,9 +160,13 @@ class GRPODataset(Dataset):
                     self.video_resized_w,
                     self.video_resized_h,
                     self.data_args.fps,
-                    self.data_args.nframes,
+                    effective_nframes,
                     self.image_patch_size,
                     return_video_metadata=self.return_video_metadata,
+                    meta_cache=self.meta_cache,
+                    rel_path=rel_video_file,
+                    dataset_tag="grpo",
+                    enforce_qwen3_pixel_align=self.enforce_qwen3_pixel_align,
                 )
                 videos.append(video_input)
         else:
@@ -134,6 +174,7 @@ class GRPODataset(Dataset):
             pixel_key = None
             images = None
             videos = None
+            resolved_duration = sources.get("duration_sec")
 
         conversations = copy.deepcopy(llava_to_openai(sources["conversations"], is_video=is_video))
 
@@ -239,15 +280,19 @@ class GRPODataset(Dataset):
         prompt_mm_token_type_ids = torch.cat(all_mm_token_type_ids, dim=0).to(torch.long)
         prompt_attention_mask = (prompt_input_ids > -1000000).to(torch.long)
 
+        qtype_val = sources.get("question_type", "")
+        is_phase_flag = bool(sources.get("is_phase_task", False) or str(qtype_val).lower() in _PHASE_QTYPES)
         data_dict = dict(
             prompt_input_ids=prompt_input_ids,
             prompt_attention_mask=prompt_attention_mask,
             prompt_mm_token_type_ids=prompt_mm_token_type_ids,
             correct_answer=sources.get("correct_answer", ""),
-            question_type=sources.get("question_type", ""),
+            question_type=qtype_val,
             reference_reasoning=sources.get("reference_reasoning", ""),
             reward_type=sources.get("reward_type", "deterministic"),
             sample_id=sources.get("id", f"grpo_{i}"),
+            duration_sec=float(resolved_duration) if resolved_duration is not None else None,
+            is_phase_task=is_phase_flag,
         )
 
         if pixel_key and grid_key and len(all_pixel_values) > 0:
@@ -289,6 +334,8 @@ class DataCollatorForGRPODataset(object):
         reference_reasonings = []
         reward_types = []
         sample_ids = []
+        durations_sec = []
+        is_phase_tasks = []
 
         for example in examples:
             batch_prompt_input_ids.append(example["prompt_input_ids"])
@@ -322,6 +369,8 @@ class DataCollatorForGRPODataset(object):
             reference_reasonings.append(example.get("reference_reasoning", ""))
             reward_types.append(example.get("reward_type", ""))
             sample_ids.append(example.get("sample_id", ""))
+            durations_sec.append(example.get("duration_sec"))
+            is_phase_tasks.append(bool(example.get("is_phase_task", False)))
 
         # Pad prompt sequence to left for causal generation
         prompt_input_ids = pad_sequence(
@@ -341,6 +390,8 @@ class DataCollatorForGRPODataset(object):
             "reference_reasonings": reference_reasonings,
             "reward_types": reward_types,
             "sample_ids": sample_ids,
+            "durations_sec": durations_sec,
+            "is_phase_tasks": is_phase_tasks,
             # Flat-tensor block boundaries (rows per example) for G-expansion.
             "video_grid_lengths": video_grid_lengths,
             "video_patch_lengths": video_patch_lengths,

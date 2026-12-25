@@ -1,40 +1,41 @@
+import ast
+import importlib.util
 import os
+import pathlib
 import torch
 from peft import LoraConfig, get_peft_model
-import ast
-
-# Env quirk: deepspeed is installed (importable) but unusable without CUDA_HOME
-# for its JIT op check; accelerate's extract_model_from_parallel imports it
-# unconditionally during Trainer init. Hide it so unwrap skips DeepSpeed.
-try:
-    import accelerate.utils.other as _acc_other
-
-    _orig_is_ds = _acc_other.is_deepspeed_available
-    _acc_other.is_deepspeed_available = lambda *a, **k: False
-    try:
-        import transformers.utils.import_utils as _tui
-
-        _tui.is_deepspeed_available = lambda *a, **k: False
-    except Exception:
-        pass
-except Exception:
-    pass
-
 from transformers import (
     AutoProcessor,
     BitsAndBytesConfig,
     HfArgumentParser,
 )
+
+# Env quirk: deepspeed may be importable without CUDA_HOME for its JIT op check;
+# only hide it if DS_ALLOW_IMPORT != 1.
+if os.environ.get("DS_ALLOW_IMPORT", "0") != "1":
+    try:
+        import accelerate.utils.other as _acc_other
+
+        _acc_other.is_deepspeed_available = lambda *a, **k: False
+        try:
+            import transformers.utils.import_utils as _tui
+
+            _tui.is_deepspeed_available = lambda *a, **k: False
+        except Exception:
+            pass
+    except Exception:
+        pass
+
 from model.load_model import get_qwen_vl_generation_backbone, load_qwen_vl_generation_model
 from trainer.grpo_trainer import QwenGRPOTrainer
 from dataset.grpo_dataset import make_grpo_data_module
 from params import DataArguments, ModelArguments, GRPOArguments
+from hf_sync import HFCheckpointAndLogCallback, maybe_resume_from_hub
 from train.train_utils import (
     get_peft_state_dict,
     get_peft_state_non_lora,
     safe_save_model_for_hf_trainer,
 )
-import pathlib
 
 local_rank = None
 
@@ -44,7 +45,8 @@ def rank0_print(*args):
         print(*args)
 
 
-def find_target_linear_names(model, num_lora_modules=-1, lora_namespan_exclude=[], verbose=True):
+def find_target_linear_names(model, num_lora_modules=-1, lora_namespan_exclude=None, verbose=True):
+    lora_namespan_exclude = list(lora_namespan_exclude or [])
     linear_cls = torch.nn.modules.Linear
     embedding_cls = torch.nn.modules.Embedding
     lora_module_names = []
@@ -73,39 +75,31 @@ def configure_vision_tower(model, training_args, compute_dtype, device):
     vision_tower = backbone.visual
     vision_tower.to(dtype=compute_dtype, device=device)
 
-    vision_model_params = backbone.visual.parameters()
-    set_requires_grad(vision_model_params, not training_args.freeze_vision_tower)
-
-    # Handle merger specifically
-    merger_params = backbone.visual.merger.parameters()
-    set_requires_grad(merger_params, not training_args.freeze_merger)
-
+    set_requires_grad(backbone.visual.parameters(), not training_args.freeze_vision_tower)
+    set_requires_grad(backbone.visual.merger.parameters(), not training_args.freeze_merger)
     if hasattr(backbone.visual, "deepstack_merger_list"):
-        deepstack_merger_list_params = backbone.visual.deepstack_merger_list.parameters()
-        set_requires_grad(deepstack_merger_list_params, not training_args.freeze_merger)
+        set_requires_grad(backbone.visual.deepstack_merger_list.parameters(), not training_args.freeze_merger)
 
 
 def configure_llm(model, training_args):
     backbone = get_qwen_vl_generation_backbone(model)
-    lm_head = model.lm_head.parameters()
-    set_requires_grad(lm_head, not training_args.freeze_llm)
-
-    llm_params = backbone.language_model.parameters()
-    set_requires_grad(llm_params, not training_args.freeze_llm)
+    set_requires_grad(model.lm_head.parameters(), not training_args.freeze_llm)
+    set_requires_grad(backbone.language_model.parameters(), not training_args.freeze_llm)
 
 
 def unfreeze_topk_layers(model, k_llm: int = 0, k_vis: int = 0):
     backbone = get_qwen_vl_generation_backbone(model)
-
     if k_llm and hasattr(backbone, "language_model") and hasattr(backbone.language_model, "layers"):
         for layer in backbone.language_model.layers[-k_llm:]:
             for p in layer.parameters():
-                p.requires_grad = True
+                if p.dtype.is_floating_point or p.dtype.is_complex:
+                    p.requires_grad = True
 
     if k_vis and hasattr(backbone, "visual") and hasattr(backbone.visual, "blocks"):
         for blk in backbone.visual.blocks[-k_vis:]:
             for p in blk.parameters():
-                p.requires_grad = True
+                if p.dtype.is_floating_point or p.dtype.is_complex:
+                    p.requires_grad = True
 
 
 def train():
@@ -115,9 +109,7 @@ def train():
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
     if data_args.nframes is not None and data_args.fps is not None:
-        raise ValueError(
-            "You cannot set both `nframes` and `fps` at the same time. Please set only one of them."
-        )
+        raise ValueError("You cannot set both `nframes` and `fps` at the same time. Please set only one of them.")
 
     if training_args.lora_enable and not training_args.freeze_llm:
         raise ValueError("If `lora_enable` is True, `freeze_llm` must also be True.")
@@ -138,6 +130,11 @@ def train():
 
         if not training_args.vision_lora:
             training_args.lora_namespan_exclude += ["visual"]
+
+    # Gracefully fallback to SDPA if flash_attn isn't installed
+    if not training_args.disable_flash_attn2 and importlib.util.find_spec("flash_attn") is None:
+        rank0_print("WARNING: flash_attn not installed — falling back to SDPA.")
+        training_args.disable_flash_attn2 = True
 
     local_rank = training_args.local_rank
     compute_dtype = (
@@ -170,15 +167,8 @@ def train():
     )
 
     model.config.use_cache = False
-    model_to_configure = model
-    configure_llm(model_to_configure, training_args)
-    configure_vision_tower(model_to_configure, training_args, compute_dtype, training_args.device)
-
-    unfreeze_topk_layers(
-        model_to_configure,
-        k_llm=getattr(training_args, "unfreeze_topk_llm", 0),
-        k_vis=getattr(training_args, "unfreeze_topk_vision", 0),
-    )
+    configure_llm(model, training_args)
+    configure_vision_tower(model, training_args, compute_dtype, training_args.device)
 
     if training_args.gradient_checkpointing:
         if training_args.vision_lora:
@@ -211,13 +201,14 @@ def train():
             ),
             lora_dropout=training_args.lora_dropout,
             bias=training_args.lora_bias,
+            use_dora=training_args.use_dora,  # P2 fix
         )
         if training_args.bits == 16:
             if training_args.bf16:
                 model.to(torch.bfloat16)
             if training_args.fp16:
                 model.to(torch.float16)
-        rank0_print("Adding LoRA to the model for GRPO...")
+        rank0_print("Adding LoRA to the model for GRPO/RLVR...")
         model = get_peft_model(model, peft_config)
 
         if not training_args.freeze_vision_tower:
@@ -229,6 +220,13 @@ def train():
             for name, param in model.named_parameters():
                 if "merger" in name and (param.dtype.is_floating_point or param.dtype.is_complex):
                     param.requires_grad = True
+
+    # P2 fix: apply unfreeze_topk_layers AFTER get_peft_model
+    unfreeze_topk_layers(
+        model,
+        k_llm=getattr(training_args, "unfreeze_topk_llm", 0),
+        k_vis=getattr(training_args, "unfreeze_topk_vision", 0),
+    )
 
     processor = AutoProcessor.from_pretrained(model_args.model_id)
 
@@ -243,10 +241,6 @@ def train():
                 module = module.to(torch.float32)
             if "lm_head" in name or "embed_token" in name:
                 if hasattr(module, "weight"):
-                    # Keep lm_head/embed in float32 to match LayerNorm float32 output.
-                    # Previous code cast to bfloat16 -> dtype mismatch: hidden (float32 from norm)
-                    # vs lm_head weight (bfloat16) causes RuntimeError in generate (outside autocast).
-                    # See: expected scalar type BFloat16 but found Float at lm_head.
                     module = module.to(torch.float32)
 
     data_module = make_grpo_data_module(
@@ -255,20 +249,66 @@ def train():
         data_args=data_args,
     )
 
+    dc_path = os.path.join(training_args.output_dir, "difficulty_cache.json")
+
+    # Resolve resume checkpoint BEFORE creating trainer so restored difficulty_cache.json loads cleanly
+    resume_ckpt = None
+    if training_args.auto_resume_from_hub and training_args.hf_runs_repo:
+        resume_ckpt = maybe_resume_from_hub(
+            runs_repo=training_args.hf_runs_repo,
+            stage_name=training_args.hf_stage_name,
+            local_checkpoints_dir=training_args.output_dir,
+            token=os.environ.get("HF_TOKEN"),
+            difficulty_cache_path=dc_path,
+        )
+    elif list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
+        resume_ckpt = True
+
+    trainer_holder = {}
+
+    hf_callback = HFCheckpointAndLogCallback(
+        runs_repo=training_args.hf_runs_repo,
+        stage_name=training_args.hf_stage_name,
+        run_log_dir=training_args.run_log_dir or os.path.join(training_args.output_dir, "logs"),
+        token=os.environ.get("HF_TOKEN"),
+        private=training_args.hf_hub_private,
+        sync_every_n_saves=training_args.hf_sync_every_n_saves,
+        sync_logs_interval_steps=training_args.hf_sync_logs_interval_steps,
+        keep_remote_checkpoints=training_args.hf_keep_remote_checkpoints,
+        difficulty_cache_saver=lambda p: trainer_holder["trainer"].save_difficulty_cache(p)
+        if "trainer" in trainer_holder else None,
+        tb_dir=os.path.join(training_args.output_dir, "runs"),
+        enabled=training_args.hf_sync_enable,
+        extra_config={
+            "model_id": model_args.model_id,
+            "rl_loss_type": training_args.rl_loss_type,
+            "advantage_scale": training_args.advantage_scale,
+            "beta": training_args.beta,
+            "num_generations": training_args.num_generations,
+            "max_completion_length": training_args.max_completion_length,
+            "nframes": data_args.nframes,
+            "min_phase_nframes": data_args.min_phase_nframes,
+        },
+    )
+
     trainer = QwenGRPOTrainer(
         model=model,
         processing_class=processor,
         args=training_args,
+        callbacks=[hf_callback],
+        difficulty_cache_path=dc_path,
         **data_module,
     )
+    trainer_holder["trainer"] = trainer
 
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-        trainer.train(resume_from_checkpoint=True)
+    if resume_ckpt:
+        rank0_print(f"Resuming GRPO/RLVR training from: {resume_ckpt}")
+        trainer.train(resume_from_checkpoint=resume_ckpt)
     else:
         trainer.train()
 
     trainer.save_state()
-
+    trainer.save_difficulty_cache(dc_path)
     model.config.use_cache = True
 
     if training_args.lora_enable:
@@ -279,9 +319,11 @@ def train():
             model.config.save_pretrained(training_args.output_dir)
             model.save_pretrained(training_args.output_dir, state_dict=state_dict)
             processor.save_pretrained(training_args.output_dir)
-            torch.save(
-                non_lora_state_dict, os.path.join(training_args.output_dir, "non_lora_state_dict.bin")
-            )
+            if non_lora_state_dict:
+                torch.save(
+                    non_lora_state_dict,
+                    os.path.join(training_args.output_dir, "non_lora_state_dict.bin"),
+                )
     else:
         safe_save_model_for_hf_trainer(trainer, output_dir=training_args.output_dir)
 

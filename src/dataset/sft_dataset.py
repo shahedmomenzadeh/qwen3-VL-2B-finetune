@@ -1,6 +1,7 @@
 import copy
+import logging
 import os
-from typing import Dict
+from typing import Dict, Optional
 import torch
 import transformers
 import ujson as json
@@ -24,10 +25,16 @@ from .data_utils import (
     get_qwen_multimodal_settings,
     get_video_info,
     llava_to_openai,
+    load_video_meta_cache,
     model_supports_optional_reasoning,
     pad_sequence,
+    resolve_effective_nframes,
+    truncate_sequence,
     use_default_system_message,
 )
+
+logger = logging.getLogger(__name__)
+
 
 class SupervisedDataset(Dataset):
     """Dataset for supervised fine-tuning."""
@@ -39,10 +46,12 @@ class SupervisedDataset(Dataset):
         data_args: DataArguments,
         model_id,
         padding=True,
+        max_seq_length: int = 32768,
     ):
         super(SupervisedDataset, self).__init__()
         if isinstance(data_path, str):
-            list_data_dict = json.load(open(data_path, "r"))
+            with open(data_path, "r", encoding="utf-8") as f:
+                list_data_dict = json.load(f)
         else:
             list_data_dict = data_path
 
@@ -51,6 +60,7 @@ class SupervisedDataset(Dataset):
         self.list_data_dict = list_data_dict
         self.data_args = data_args
         self.padding = padding
+        self.max_length = int(max_seq_length or 32768)
         self.image_min_pixel = data_args.image_min_pixels
         self.image_max_pixel = data_args.image_max_pixels
         self.video_min_pixel = data_args.video_min_pixels
@@ -61,6 +71,12 @@ class SupervisedDataset(Dataset):
         self.video_resized_h = data_args.video_resized_height
         self.fps = data_args.fps
         self.nframes = data_args.nframes
+        self.full_video_nframes = getattr(data_args, "full_video_nframes", None)
+        self.min_phase_nframes = getattr(data_args, "min_phase_nframes", None)
+        self.enforce_qwen3_pixel_align = bool(getattr(data_args, "enforce_qwen3_pixel_align", True))
+        self.task_adaptive_fps = bool(getattr(data_args, "task_adaptive_fps", True))
+        self.meta_cache = load_video_meta_cache(getattr(data_args, "video_meta_cache_path", None))
+        self._warned_trunc = False
 
         self.model_type, self.image_patch_size, self.return_video_metadata = get_qwen_multimodal_settings(
             self.model_id
@@ -122,21 +138,48 @@ class SupervisedDataset(Dataset):
             if isinstance(video_files, str):
                 video_files = [video_files]
 
+            effective_nframes = resolve_effective_nframes(
+                self.data_args.nframes,
+                source=str(sources.get("source", "")),
+                question_type=str(sources.get("question_type", "")),
+                is_full_video=str(sources.get("id", "")).startswith("full_"),
+                full_video_nframes=self.full_video_nframes,
+                min_phase_nframes=self.min_phase_nframes,
+                task_adaptive=self.task_adaptive_fps,
+            )
+
             videos = []
+            video_kwargs = {}
+            sec_folder = getattr(self.data_args, "secondary_video_folder", None)
+            preferred_tag = str(sources.get("video_root_tag") or "sft")
             for video_file in video_files:
-                if not os.path.exists(video_file):
-                    if not video_file.startswith("http"):
-                        video_file = os.path.join(video_folder, video_file)
+                rel_video_file = video_file
+                if not os.path.exists(video_file) and not video_file.startswith("http"):
+                    if preferred_tag == "grpo" and sec_folder:
+                        cand = os.path.join(sec_folder, video_file)
+                        video_file = cand if os.path.exists(cand) else os.path.join(video_folder, video_file)
+                    else:
+                        cand = os.path.join(video_folder, video_file)
+                        if not os.path.exists(cand) and sec_folder:
+                            alt = os.path.join(sec_folder, video_file)
+                            if os.path.exists(alt):
+                                cand = alt
+                                preferred_tag = "grpo"
+                        video_file = cand
                 video_input, video_kwargs = get_video_info(
-                    video_file, 
-                    self.video_min_pixel, 
-                    self.video_max_pixel, 
-                    self.video_resized_w, 
-                    self.video_resized_h, 
+                    video_file,
+                    self.video_min_pixel,
+                    self.video_max_pixel,
+                    self.video_resized_w,
+                    self.video_resized_h,
                     self.data_args.fps,
-                    self.data_args.nframes,
+                    effective_nframes,
                     self.image_patch_size,
-                    return_video_metadata=self.return_video_metadata
+                    return_video_metadata=self.return_video_metadata,
+                    meta_cache=self.meta_cache,
+                    rel_path=rel_video_file,
+                    dataset_tag=preferred_tag,
+                    enforce_qwen3_pixel_align=self.enforce_qwen3_pixel_align,
                 )
                 videos.append(video_input)
         else:
@@ -278,8 +321,19 @@ class SupervisedDataset(Dataset):
         labels = torch.cat(all_labels, dim=0).to(torch.long)
         mm_token_type_ids = torch.cat(all_mm_token_type_ids, dim=0).to(torch.long)
 
-        # eos_token_id = processor.tokenizer.convert_tokens_to_ids(DEFAULT_IM_END_TOKEN)
-        # input_ids, labels = truncate_sequence(input_ids, labels, self.max_length, eos_token_id)
+        # Re-enabled safe sequence truncation (only fires if > max_length).
+        if input_ids.size(0) > self.max_length:
+            if not self._warned_trunc:
+                logger.warning(
+                    "SupervisedDataset truncating sequence from %d to max_seq_length=%d (sample=%s).",
+                    input_ids.size(0),
+                    self.max_length,
+                    sources[0].get("id") if isinstance(sources, list) and sources else "?",
+                )
+                self._warned_trunc = True
+            eos_token_id = processor.tokenizer.convert_tokens_to_ids(DEFAULT_IM_END_TOKEN)
+            input_ids, labels = truncate_sequence(input_ids, labels, self.max_length, eos_token_id)
+            mm_token_type_ids = mm_token_type_ids[: input_ids.size(0)]
 
         attention_mask = (input_ids > -1000000).to(torch.long)
 
@@ -366,20 +420,25 @@ class DataCollatorForSupervisedDataset(object):
 
         return data_dict
 
-def make_supervised_data_module(model_id, processor, data_args):
+def make_supervised_data_module(model_id, processor, data_args, max_seq_length: int = 32768):
     """Make dataset and collator for supervised fine-tuning."""
     sft_dataset = SupervisedDataset(
-        data_path=data_args.data_path, processor=processor, data_args=data_args, model_id=model_id
+        data_path=data_args.data_path,
+        processor=processor,
+        data_args=data_args,
+        model_id=model_id,
+        max_seq_length=max_seq_length,
     )
     eval_dataset = None
     if data_args.eval_path is not None:
         eval_dataset = SupervisedDataset(
-              data_path=data_args.eval_path,
-              processor=processor,
-              data_args=data_args,
-              model_id=model_id
-          )
-        
+            data_path=data_args.eval_path,
+            processor=processor,
+            data_args=data_args,
+            model_id=model_id,
+            max_seq_length=max_seq_length,
+        )
+
     data_collator = DataCollatorForSupervisedDataset(pad_token_id=processor.tokenizer.pad_token_id)
 
     return dict(train_dataset=sft_dataset,

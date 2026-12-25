@@ -14,9 +14,10 @@ hf_cache/
 # Training outputs
 output/
 
-# Generated data files (regenerate with prepare_sft.py / prepare_grpo.py)
+# Generated data files (regenerate with prepare_sft.py / prepare_grpo.py / prepare_optimized_datasets.py)
 data/*.json
 data/tiny_test/
+data/optimized/
 
 # Dataset: exclude media & raw annotations (distributed separately via HF Hub).
 # Helper scripts + small metadata stay tracked so a fresh clone can bootstrap.

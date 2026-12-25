@@ -27,31 +27,48 @@ from typing import Optional, Tuple
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Paths
-BASE_DIR = Path("/workspace/qwen3-VL-2B-finetune")
-OUTPUT_DIR = BASE_DIR / "output"
-LOG_DIR = OUTPUT_DIR / "logs/grpo"
+# Paths (portable — no hardcoded personal workspace or repos)
+BASE_DIR = Path(os.environ.get("BASE_DIR", str(Path(__file__).resolve().parent.parent)))
+STAGE_NAME = os.environ.get("STAGE_NAME", "grpo_v2")
+OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", str(BASE_DIR / "output")))
+_DEFAULT_LOG_DIR = OUTPUT_DIR / STAGE_NAME / "logs"
+if not _DEFAULT_LOG_DIR.exists() and (OUTPUT_DIR / "logs/grpo").exists():
+    _DEFAULT_LOG_DIR = OUTPUT_DIR / "logs/grpo"
+LOG_DIR = Path(os.environ.get("LOG_DIR", str(_DEFAULT_LOG_DIR)))
 TRAIN_LOG = LOG_DIR / "train.log"
 GPU_CSV = LOG_DIR / "gpu.csv"
 CONFIG_TXT = LOG_DIR / "config.txt"
 CMD_TXT = LOG_DIR / "cmd.txt"
-CHECKPOINTS_DIR = Path(os.environ.get("CHECKPOINTS_DIR", str(OUTPUT_DIR / "grpo_lora")))
-MERGED_DIR = Path(os.environ.get("MERGED_DIR", str(OUTPUT_DIR / "grpo_merged")))
-MODEL_BASE = os.environ.get("MODEL_BASE", "shahedm2001/qwen3-vl-2b-cataract-sft-stage2")
-STATE_FILE = Path(os.environ.get("STATE_FILE", str(OUTPUT_DIR / ".sync_state.json")))
-DATASET_LABEL = os.environ.get("DATASET_LABEL", "dataset_grpo")
+_DEFAULT_CKPTS = OUTPUT_DIR / STAGE_NAME / "checkpoints"
+if not _DEFAULT_CKPTS.exists() and (OUTPUT_DIR / "grpo_lora").exists():
+    _DEFAULT_CKPTS = OUTPUT_DIR / "grpo_lora"
+CHECKPOINTS_DIR = Path(os.environ.get("CHECKPOINTS_DIR", str(_DEFAULT_CKPTS)))
+_DEFAULT_MERGED = OUTPUT_DIR / STAGE_NAME / ("sft_merged" if "sft" in STAGE_NAME.lower() else "grpo_merged")
+MERGED_DIR = Path(os.environ.get("MERGED_DIR", str(_DEFAULT_MERGED)))
+MODEL_BASE = os.environ.get("MODEL_BASE", "Qwen/Qwen3-VL-2B-Instruct")
+STATE_FILE = Path(os.environ.get("STATE_FILE", str(OUTPUT_DIR / f".sync_state_{STAGE_NAME}.json")))
+DATASET_LABEL = os.environ.get("DATASET_LABEL", STAGE_NAME)
+TRAIN_PROCESS_PATTERN = os.environ.get(
+    "TRAIN_PROCESS_PATTERN",
+    "train_sft.py" if "sft" in STAGE_NAME.lower() else "train_grpo.py",
+)
 TB_OFFSET = int(os.environ.get("TB_OFFSET", "0"))
 TB_MERGE_DEST = Path(os.environ["TB_MERGE_DEST"]) if "TB_MERGE_DEST" in os.environ else None
-WATCHDOG_LOG = OUTPUT_DIR / "logs/watchdog.log"
-PYTHON_BIN = BASE_DIR / ".venv/bin/python"
+WATCHDOG_LOG = Path(os.environ.get("WATCHDOG_LOG", str(LOG_DIR / "watchdog.log")))
+_VENV_PY = BASE_DIR / ".venv/bin/python"
+PYTHON_BIN = Path(os.environ.get("PYTHON_BIN", str(_VENV_PY if _VENV_PY.exists() else sys.executable)))
 
-# Hugging Face Configuration
-MODEL_REPO = "shahedm2001/qwen3-vl-2b-cataract-grpo"
-RUNS_REPO = "shahedm2001/qwen3-vl-2b-cataract-grpo-runs"
+# Hugging Face Configuration (all via env vars)
+MODEL_REPO = os.environ.get("MODEL_REPO", os.environ.get("HF_HUB_REPO", "")).strip()
+RUNS_REPO = os.environ.get(
+    "RUNS_REPO",
+    os.environ.get("HF_RUNS_REPO", os.environ.get("HF_HUB_RUNS_REPO", MODEL_REPO)),
+).strip()
 
 # Interval settings
-REPORT_INTERVAL_SECONDS = 3600  # 60 minutes
-LOOP_SLEEP_SECONDS = 30         # 30 seconds poll
+REPORT_INTERVAL_SECONDS = int(os.environ.get("REPORT_INTERVAL_SECONDS", "3600"))  # 60 minutes
+LOOP_SLEEP_SECONDS = int(os.environ.get("LOOP_SLEEP_SECONDS", "30"))              # 30 seconds poll
+MILESTONE_INTERVAL = int(os.environ.get("MILESTONE_INTERVAL", "25"))              # steps per sync
 
 
 def log_watchdog(msg: str):
@@ -68,25 +85,12 @@ def log_watchdog(msg: str):
 
 
 def get_telegram_credentials():
-    """Retrieve Telegram Bot Token and Chat ID."""
+    """Retrieve Telegram Bot Token and Chat ID strictly from environment variables."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("HERMES_SESSION_CHAT_ID", "").strip() or os.environ.get("TELEGRAM_HOME_CHANNEL", "").strip()
-
-    if not token and os.path.exists("/root/.hermes/.env"):
-        try:
-            with open("/root/.hermes/.env", "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("TELEGRAM_BOT_TOKEN="):
-                        token = line.split("=", 1)[1].strip().strip("\"'")
-                    elif line.startswith("TELEGRAM_HOME_CHANNEL=") and not chat_id:
-                        chat_id = line.split("=", 1)[1].strip().strip("\"'")
-        except Exception as e:
-            log_watchdog(f"Warning: could not read /root/.hermes/.env: {e}")
-
-    if not chat_id:
-        chat_id = "52775645"  # Fallback to Shahed's Telegram Chat ID
-
+    chat_id = (
+        os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        or os.environ.get("TELEGRAM_HOME_CHANNEL", "").strip()
+    )
     return token, chat_id
 
 
@@ -283,9 +287,9 @@ def save_sync_state(state: dict):
 
 
 def is_train_grpo_alive() -> bool:
-    """Check if train_grpo.py process is alive."""
+    """Check if the monitored training process (train_grpo.py / train_sft.py) is alive."""
     try:
-        res = subprocess.run(["pgrep", "-f", "train_grpo.py"], capture_output=True, text=True)
+        res = subprocess.run(["pgrep", "-f", TRAIN_PROCESS_PATTERN], capture_output=True, text=True)
         return res.returncode == 0 and bool(res.stdout.strip())
     except Exception:
         return False
@@ -559,6 +563,9 @@ def is_checkpoint_ready(checkpoint_path: Path) -> bool:
 
 def upload_milestone(checkpoint_path: Path, step: int, milestone: int) -> Optional[str]:
     """Upload checkpoint and logs to Hugging Face under a distinct dataset+timestamped folder (no overwriting)."""
+    if not MODEL_REPO:
+        log_watchdog("MODEL_REPO / HF_HUB_REPO not set; skipping milestone upload.")
+        return None
     api, token = get_hf_api()
     if not api or not token:
         log_watchdog("Cannot upload milestone: Hugging Face API not available.")
@@ -567,7 +574,7 @@ def upload_milestone(checkpoint_path: Path, step: int, milestone: int) -> Option
     log_watchdog(f"Starting upload for milestone {milestone} (using {checkpoint_path.name})...")
 
     # Verify essential checkpoint files
-    req_files = ["adapter_model.safetensors", "adapter_config.json"]
+    req_files = ["trainer_state.json"]
     for rf in req_files:
         if not (checkpoint_path / rf).exists():
             log_watchdog(f"Checkpoint {checkpoint_path.name} is missing {rf}; skipping upload.")
@@ -577,16 +584,17 @@ def upload_milestone(checkpoint_path: Path, step: int, milestone: int) -> Option
         dataset_name = DATASET_LABEL
         time_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         folder_name = f"{checkpoint_path.name}_{dataset_name}_{time_str}"
-        remote_ckpt_path = f"checkpoints/{folder_name}"
+        remote_ckpt_path = f"{STAGE_NAME}/checkpoints/{folder_name}"
 
         # Sanitize auto-generated checkpoint README.md to ensure valid Hub base_model
         ckpt_readme = checkpoint_path / "README.md"
         if ckpt_readme.exists():
             try:
                 rm_text = ckpt_readme.read_text(encoding="utf-8")
-                if "/workspace" in rm_text:
-                    rm_text = re.sub(r"base_model:\s*/workspace[^\n]+", f"base_model: {MODEL_REPO}", rm_text)
-                    rm_text = re.sub(r"base_model:adapter:/workspace[^\n]+", f"base_model:adapter:{MODEL_REPO}", rm_text)
+                base_str = str(BASE_DIR)
+                if "/workspace" in rm_text or base_str in rm_text or "base_model: /" in rm_text:
+                    rm_text = re.sub(r"base_model:\s*/[^\n]+", f"base_model: {MODEL_BASE}", rm_text)
+                    rm_text = re.sub(r"base_model:adapter:/[^\n]+", f"base_model:adapter:{MODEL_BASE}", rm_text)
                     ckpt_readme.write_text(rm_text, encoding="utf-8")
                     log_watchdog(f"Sanitized base_model metadata in {checkpoint_path.name}/README.md")
             except Exception as e:
@@ -690,15 +698,16 @@ def run_completion_tasks(state: dict):
         time.sleep(15)
         waited += 15
 
-    # If merge still not done, run merge manually
-    if not (MERGED_DIR / "config.json").exists():
-        log_watchdog("Running merge_lora.py manually...")
+    # If merge still not done, run merge manually in native bfloat16
+    if not (MERGED_DIR / "config.json").exists() and (CHECKPOINTS_DIR / "adapter_config.json").exists():
+        log_watchdog("Running merge_lora.py manually in bfloat16...")
         cmd_merge = [
             str(PYTHON_BIN),
             "src/merge_lora.py",
             "--model-path", str(CHECKPOINTS_DIR),
             "--model-base", MODEL_BASE,
             "--save-model-path", str(MERGED_DIR),
+            "--dtype", "bfloat16",
             "--safe-serialization",
         ]
         res = subprocess.run(cmd_merge, cwd=str(BASE_DIR), capture_output=True, text=True)
@@ -715,24 +724,33 @@ def run_completion_tasks(state: dict):
         except Exception as e:
             log_watchdog(f"Error merging TensorBoard events: {e}")
 
-    # 2. Run upload_run_to_hub.py
+    # 2. Run upload_run_to_hub.py (only if repos & token are configured)
     api, token = get_hf_api()
-    if token:
+    if token and (RUNS_REPO or MODEL_REPO):
         os.environ["HF_TOKEN"] = token
-
-    upload_cmd = [
-        str(PYTHON_BIN),
-        "src/upload_run_to_hub.py",
-        "--output-dir", "output",
-        "--merged-dir", str(MERGED_DIR.relative_to(BASE_DIR)),
-        "--runs-repo", RUNS_REPO,
-        "--model-repo", MODEL_REPO,
-    ]
-    log_watchdog(f"Running {' '.join(upload_cmd)}...")
-    res = subprocess.run(upload_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
-    log_watchdog(f"upload_run_to_hub output:\n{res.stdout}")
-    if res.returncode != 0:
-        log_watchdog(f"upload_run_to_hub error:\n{res.stderr}")
+        try:
+            rel_merged = str(MERGED_DIR.relative_to(BASE_DIR))
+        except ValueError:
+            rel_merged = str(MERGED_DIR)
+        upload_cmd = [
+            str(PYTHON_BIN),
+            "src/upload_run_to_hub.py",
+            "--output-dir", str(OUTPUT_DIR),
+            "--merged-dir", rel_merged,
+            "--runs-repo", RUNS_REPO,
+            "--model-repo", MODEL_REPO,
+        ]
+        if not RUNS_REPO:
+            upload_cmd.append("--skip-runs")
+        if not MODEL_REPO:
+            upload_cmd.append("--skip-model")
+        log_watchdog(f"Running {' '.join(upload_cmd)}...")
+        res = subprocess.run(upload_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+        log_watchdog(f"upload_run_to_hub output:\n{res.stdout}")
+        if res.returncode != 0:
+            log_watchdog(f"upload_run_to_hub error:\n{res.stderr}")
+    else:
+        log_watchdog("Skipping upload_run_to_hub.py (HF_TOKEN or MODEL_REPO/RUNS_REPO not configured).")
 
     # 3. Collect final statistics
     parsed_log = parse_train_log()
@@ -864,10 +882,9 @@ def main():
                 state["last_reported_step"] = curr_step
                 save_sync_state(state)
 
-            # ── Task B: Milestone Upload (Every 20 Steps) ────────────
-            # Target milestones: 20, 40, 60, 80, 100, 120, ...
+            # ── Task B: Milestone Upload ─────────────────────────────
             total_steps = parsed_log.get("progress", {}).get("total_steps", 532) if parsed_log else 532
-            milestones = [m for m in range(20, total_steps, 20)]
+            milestones = [m for m in range(MILESTONE_INTERVAL, total_steps + 1, MILESTONE_INTERVAL)]
             for ms in milestones:
                 if curr_step >= ms and ms not in state.get("uploaded_milestones", []):
                     target_ckpt_path = CHECKPOINTS_DIR / f"checkpoint-{ms}"

@@ -4,6 +4,7 @@ import torch.nn as nn
 from typing import Optional, List, Union, Dict, Any
 from dataclasses import dataclass
 
+from contextlib import nullcontext
 from transformers import Trainer, GenerationConfig
 from transformers.trainer import (
     is_sagemaker_mp_enabled,
@@ -164,8 +165,35 @@ class QwenSFTTrainer(Trainer):
 
 
         if self.args.should_save:
-            torch.save(non_lora, os.path.join(output_dir, "non_lora_state_dict.bin"))
-            self.model.base_model.config.to_json_file(os.path.join(output_dir, "config.json"))
+            if non_lora:
+                torch.save(non_lora, os.path.join(output_dir, "non_lora_state_dict.bin"))
+            cfg = getattr(getattr(self.model, "base_model", None), "config", None) or getattr(self.model, "config", None)
+            if cfg is not None and hasattr(cfg, "to_json_file"):
+                cfg.to_json_file(os.path.join(output_dir, "config.json"))
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        """Restore non-LoRA trainable weights (visual.merger / deepstack) alongside LoRA adapters (P0-4 fix)."""
+        super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+        non_lora_path = os.path.join(resume_from_checkpoint, "non_lora_state_dict.bin")
+        if os.path.exists(non_lora_path):
+            logger.info(f"Loading non-LoRA state dict from {non_lora_path}...")
+            try:
+                non_lora_trainables = torch.load(non_lora_path, map_location="cpu", weights_only=True)
+            except TypeError:
+                non_lora_trainables = torch.load(non_lora_path, map_location="cpu")
+            if not non_lora_trainables:
+                return
+            target_model = model if model is not None else self.model
+            load_result = target_model.load_state_dict(non_lora_trainables, strict=False)
+            if not load_result.unexpected_keys:
+                logger.info(f"Non-LoRA state dict loaded: {len(non_lora_trainables)} parameters restored.")
+            else:
+                stripped = {
+                    (k[11:] if k.startswith("base_model.") else k): v
+                    for k, v in non_lora_trainables.items()
+                }
+                load_result2 = target_model.load_state_dict(stripped, strict=False)
+                logger.info(f"Non-LoRA state dict loaded (unwrapped keys): {load_result2}")
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
         labels = inputs.get("labels") if "labels" in inputs else None
@@ -239,11 +267,11 @@ class QwenSFTTrainer(Trainer):
             device=device
         )
 
-        # Right padding (Qwen uses right padding)
+        # Left padding for causal autoregressive generation (P1-13 fix)
         for i, prompt in enumerate(batch_prompt_ids):
             prompt_len = len(prompt)
-            padded_prompts[i, :prompt_len] = prompt
-            attention_masks[i, :prompt_len] = 1
+            padded_prompts[i, -prompt_len:] = prompt
+            attention_masks[i, -prompt_len:] = 1
 
         gen_inputs = {
             "input_ids": padded_prompts,
@@ -258,7 +286,7 @@ class QwenSFTTrainer(Trainer):
             )
             for i, prompt in enumerate(batch_prompt_ids):
                 prompt_len = len(prompt)
-                padded_mm_token_type_ids[i, :prompt_len] = original_inputs["mm_token_type_ids"][i, :prompt_len]
+                padded_mm_token_type_ids[i, -prompt_len:] = original_inputs["mm_token_type_ids"][i, :prompt_len]
             gen_inputs["mm_token_type_ids"] = padded_mm_token_type_ids
 
         # Add vision inputs if present
@@ -338,6 +366,18 @@ class QwenSFTTrainer(Trainer):
         all_predictions = []
         all_references = []
         all_losses = []
+        compute_dtype = (
+            torch.bfloat16
+            if getattr(args, "bf16", False)
+            else (torch.float16 if getattr(args, "fp16", False) else torch.float32)
+        )
+        use_autocast = getattr(args, "bf16", False) or getattr(args, "fp16", False)
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=compute_dtype)
+            if use_autocast and torch.cuda.is_available()
+            else nullcontext()
+        )
+        padded_prompt_len = 0
 
         for step, inputs in enumerate(dataloader):
             # Move inputs to device
@@ -348,11 +388,10 @@ class QwenSFTTrainer(Trainer):
             batch_size = batch_input_ids.shape[0]
 
             # Compute loss using forward pass (optional, for logging)
-            with torch.no_grad():
+            with torch.no_grad(), autocast_ctx:
                 outputs = model(**inputs)
                 if hasattr(outputs, "loss") and outputs.loss is not None:
                     loss = outputs.loss.detach()
-                    # Gather loss across processes
                     loss = self.accelerator.gather(loss.repeat(batch_size))
                     all_losses.append(loss.cpu())
 
@@ -369,25 +408,31 @@ class QwenSFTTrainer(Trainer):
                 batch_prompt_ids.append(prompt_ids)
                 batch_references.append(reference_text)
 
-            # Prepare generation inputs
+            # Prepare left-padded generation inputs
             gen_inputs = self._prepare_generation_inputs(
                 batch_prompt_ids,
                 inputs,
                 tokenizer,
                 batch_input_ids.device
             )
+            padded_prompt_len = gen_inputs["input_ids"].shape[1]
 
-            # Generate
-            with torch.no_grad():
-                generated_ids = unwrapped_model.generate(
-                    **gen_inputs,
-                    generation_config=generation_config,
-                )
+            # Generate with KV cache enabled inside try/finally
+            prev_use_cache = getattr(unwrapped_model.config, "use_cache", True)
+            unwrapped_model.config.use_cache = True
+            try:
+                with torch.no_grad(), autocast_ctx:
+                    generated_ids = unwrapped_model.generate(
+                        **gen_inputs,
+                        generation_config=generation_config,
+                        use_cache=True,
+                    )
+            finally:
+                unwrapped_model.config.use_cache = prev_use_cache
 
-            # Decode generated tokens (excluding prompt)
+            # Decode generated tokens (excluding left-padded prompt width)
             for i in range(batch_size):
-                prompt_len = len(batch_prompt_ids[i])
-                new_tokens = generated_ids[i][prompt_len:]
+                new_tokens = generated_ids[i][padded_prompt_len:]
                 pred_text = tokenizer.decode(new_tokens, skip_special_tokens=True)
                 all_predictions.append(pred_text)
 
