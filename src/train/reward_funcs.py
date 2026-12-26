@@ -65,23 +65,31 @@ PHASE_NAME_TO_ID.update(
 
 
 # Symmetric immediate clinical transition adjacency DAG for phacoemulsification cataract surgery.
-# P02 (Viscoelastic) occurs clinically before both Capsulorhexis (P03) and Lens Implantation (P08).
+# P02 (Viscoelastic) hub shortcut edges (P02<->P07/P08) removed to prevent reward hacking.
 # P13 (Idle) intentionally has no active adjacent phase so predicting Idle never gains free partial credit.
 CATARACT_PHASE_DAG: Dict[str, Set[str]] = {
     "P01": {"P02"},
-    "P02": {"P01", "P03", "P07", "P08"},
+    "P02": {"P01", "P03"},
     "P03": {"P02", "P04"},
     "P04": {"P03", "P05"},
     "P05": {"P04", "P06"},
     "P06": {"P05", "P07", "P08"},
-    "P07": {"P06", "P02", "P08"},
-    "P08": {"P07", "P02", "P09"},
+    "P07": {"P06", "P08"},
+    "P08": {"P06", "P07", "P09"},
     "P09": {"P08", "P10"},
     "P10": {"P09", "P11", "P12"},
     "P11": {"P10", "P12"},
     "P12": {"P10", "P11"},
     "P13": set(),
 }
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
+
+
+def _has_cjk_or_non_english(text: str) -> bool:
+    """Detect CJK script drift in completions/reasoning."""
+    return bool(text and _CJK_RE.search(str(text)))
 
 
 # Domain keywords used solely for lightweight coherence verification on already-correct responses.
@@ -314,6 +322,7 @@ def compute_reward(
     max_comp_tokens: Optional[int] = None,
     overlong_buffer_tokens: int = 100,
     overlong_penalty_max: float = 0.5,
+    phase_dag_partial_credit: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Hardened deterministic surgical video reward function (Interface Contract #14).
@@ -324,14 +333,17 @@ def compute_reward(
         receives `format_reward = 0.0` so wrong valid-JSON responses never gain positive reward.
       - P0-6 fix: phase matching uses canonical phase_id (P01..P13) or exact normalized full
         phase_name only (no substring matching) and penalizes phase_id/phase_name contradictions.
-      - Cataract procedural-DAG partial credit: 1.0 exact, 0.3 clinically adjacent phase, 0.0 else.
+      - v2.1 fix: phase partial credit defaults to 0.0 (`phase_dag_partial_credit=0.0`) to eliminate
+        P02 hub reward hacking; CJK language drift triggers -0.1 format penalty (clamped at
+        neg_penalty) and suppresses coherence bonuses; coherence bonuses require exact correctness
+        and real clinical keywords on MCQ.
       - P1-10 fix: supports both {"observation", "reasoning", "answer"} and legacy {"explanation", "answer"},
         enforces non-empty reasoning (>= 15 chars) across all tasks, rejects reversed (start >= end),
         negative, and out-of-bounds (> duration_sec + 1.0) timestamps.
-      - Coherence bonus (+0.05) only awarded when task_reward > 0 and reasoning aligns with answer.
       - DAPO soft overlong reward shaping in (max_comp_tokens - overlong_buffer_tokens, max_comp_tokens].
     """
     neg_penalty = -abs(float(invalid_format_penalty))
+    has_cjk = _has_cjk_or_non_english(prediction)
     overlong_penalty = _compute_overlong_penalty(
         comp_tokens=comp_tokens,
         max_comp_tokens=max_comp_tokens,
@@ -412,8 +424,8 @@ def compute_reward(
                 if pred_letter == gold_letter:
                     task_reward = 1.0
                     is_correct = True
-                    # Award coherence bonus if reasoning is substantive (not trivial boilerplate)
-                    has_visual_cue = has_structured_obs or any(
+                    # Award coherence bonus strictly when reasoning contains real clinical keywords and no CJK drift
+                    has_visual_cue = any(
                         kw in reasoning_lower
                         for kw in (
                             "cornea", "incision", "blade", "keratome", "forceps", "phaco",
@@ -422,7 +434,7 @@ def compute_reward(
                             "hook", "chopper", "aspirat", "irrigat", "visible", "observe",
                         )
                     )
-                    if len(reasoning_text) >= 30 and has_visual_cue:
+                    if len(reasoning_text) >= 30 and has_visual_cue and not has_cjk and not _has_cjk_or_non_english(reasoning_text):
                         coherence_bonus = 0.05
         metric_value = task_reward
 
@@ -474,17 +486,18 @@ def compute_reward(
             format_reward = neg_penalty
         else:
             resolved_pred = pred_id or pred_name_id
+            dag_partial = max(0.0, float(phase_dag_partial_credit or 0.0))
             if resolved_pred == gt_phase:
                 task_reward = 1.0
                 is_correct = True
-            elif resolved_pred in CATARACT_PHASE_DAG.get(gt_phase, set()):
-                task_reward = 0.3
+            elif dag_partial > 0.0 and resolved_pred in CATARACT_PHASE_DAG.get(gt_phase, set()):
+                task_reward = dag_partial
                 is_correct = False
             else:
                 task_reward = 0.0
                 is_correct = False
 
-            if task_reward > 0.0 and resolved_pred is not None:
+            if is_correct and resolved_pred is not None and not has_cjk and not _has_cjk_or_non_english(reasoning_text):
                 kws = PHASE_COHERENCE_KEYWORDS.get(resolved_pred, ())
                 canon_name = PHASE_ID_TO_NAME.get(resolved_pred, "").lower()
                 if (canon_name and canon_name in reasoning_lower) or any(
@@ -509,9 +522,14 @@ def compute_reward(
             err = abs(pred_t - gt_t)
             task_reward = math.exp(-err / 1.5)
             is_correct = err <= 1.5
-            if task_reward >= 0.3 and (
-                _check_reasoning_timestamps(reasoning_text, [pred_t], tol=2.0)
-                or any(kw in reasoning_lower for kw in ("begins", "starts", "transition", "inactive", "phase", "enter"))
+            if (
+                task_reward >= 0.3
+                and not has_cjk
+                and not _has_cjk_or_non_english(reasoning_text)
+                and (
+                    _check_reasoning_timestamps(reasoning_text, [pred_t], tol=2.0)
+                    or any(kw in reasoning_lower for kw in ("begins", "starts", "transition", "inactive", "phase", "enter"))
+                )
             ):
                 coherence_bonus = 0.05
 
@@ -545,13 +563,23 @@ def compute_reward(
             tiou = (inter / union) if union > 0.0 else 0.0
             task_reward = tiou
             is_correct = tiou >= 0.5
-            if tiou >= 0.3 and (
-                _check_reasoning_timestamps(reasoning_text, [pred_start, pred_end], tol=2.5)
-                or any(kw in reasoning_lower for kw in ("from", "until", "between", "phase", "interval", "begins", "ends"))
+            if (
+                tiou >= 0.3
+                and not has_cjk
+                and not _has_cjk_or_non_english(reasoning_text)
+                and (
+                    _check_reasoning_timestamps(reasoning_text, [pred_start, pred_end], tol=2.5)
+                    or any(kw in reasoning_lower for kw in ("from", "until", "between", "phase", "interval", "begins", "ends"))
+                )
             ):
                 coherence_bonus = 0.05
 
         metric_value = task_reward
+
+    has_cjk = has_cjk or _has_cjk_or_non_english(reasoning_text)
+    if has_cjk:
+        format_reward = max(neg_penalty, format_reward - 0.1)
+        coherence_bonus = 0.0
 
     total_reward = task_reward + format_reward + coherence_bonus + overlong_penalty
 
@@ -579,6 +607,7 @@ def compute_rewards_batch(
     max_comp_tokens: Optional[int] = None,
     overlong_buffer_tokens: int = 100,
     overlong_penalty_max: float = 0.5,
+    phase_dag_partial_credit: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Batch wrapper around compute_reward returning full structured reward dicts."""
     n = len(predictions)
@@ -597,6 +626,7 @@ def compute_rewards_batch(
                 max_comp_tokens=max_comp_tokens,
                 overlong_buffer_tokens=overlong_buffer_tokens,
                 overlong_penalty_max=overlong_penalty_max,
+                phase_dag_partial_credit=phase_dag_partial_credit,
             )
         )
     return results

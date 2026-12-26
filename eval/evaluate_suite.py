@@ -44,6 +44,7 @@ from dataset.data_utils import (
 )
 from model.load_model import load_qwen_vl_generation_model
 from train.reward_funcs import (
+    CATARACT_PHASE_DAG,
     compute_reward,
     normalize_phase,
     normalize_phase_name,
@@ -136,20 +137,33 @@ def _build_prompt_inputs(
 
 def _compute_blind_temporal_baselines(records: List[Dict[str, Any]]) -> Dict[str, float]:
     b_ts = []
+    b_pairs = []
     t_iv = []
+    t_triples = []
     for r in records:
         qt = r["question_type"]
         gt = r["ground_truth"]
+        dur = r.get("duration_sec")
         if qt == "boundary_detection" and isinstance(gt, dict) and "timestamp" in gt:
-            b_ts.append(float(gt["timestamp"]))
+            gt_t = float(gt["timestamp"])
+            b_ts.append(gt_t)
+            if dur is not None and float(dur) > 0.0:
+                b_pairs.append((gt_t, float(dur)))
         elif qt == "temporal_localization" and isinstance(gt, dict) and "start" in gt and "end" in gt:
-            t_iv.append((float(gt["start"]), float(gt["end"])))
+            gs, ge = float(gt["start"]), float(gt["end"])
+            t_iv.append((gs, ge))
+            if dur is not None and float(dur) > 0.0:
+                t_triples.append((gs, ge, float(dur)))
     out: Dict[str, float] = {}
     if b_ts:
         med = sorted(b_ts)[len(b_ts) // 2]
         out["boundary_median_ts"] = round(med, 3)
         out["boundary_blind_exp_reward"] = round(sum(math.exp(-abs(t - med) / 1.5) for t in b_ts) / len(b_ts), 4)
         out["boundary_blind_mae_sec"] = round(sum(abs(t - med) for t in b_ts) / len(b_ts), 4)
+    if b_pairs:
+        errs = [abs(0.34 * d - t) for t, d in b_pairs]
+        out["boundary_dur_blind_exp_reward"] = round(sum(math.exp(-e / 1.5) for e in errs) / len(errs), 4)
+        out["boundary_dur_blind_mae_sec"] = round(sum(errs) / len(errs), 4)
     if t_iv:
         ms = sorted(x[0] for x in t_iv)[len(t_iv) // 2]
         me = sorted(x[1] for x in t_iv)[len(t_iv) // 2]
@@ -161,7 +175,41 @@ def _compute_blind_temporal_baselines(records: List[Dict[str, Any]]) -> Dict[str
         out["temporal_median_start"] = round(ms, 3)
         out["temporal_median_end"] = round(me, 3)
         out["temporal_blind_avg_tiou"] = round(sum(ious) / len(ious), 4)
+    if t_triples:
+        d_ious = []
+        for gs, ge, d in t_triples:
+            ps, pe = 8.4, max(9.4, d - 1.0)
+            inter = max(0.0, min(pe, ge) - max(ps, gs))
+            union = (pe - ps) + (ge - gs) - inter
+            d_ious.append((inter / union) if union > 0 else 0.0)
+        out["temporal_dur_blind_avg_tiou"] = round(sum(d_ious) / len(d_ious), 4)
+        out["temporal_dur_blind_tiou_at_05"] = round(sum(1 for v in d_ious if v >= 0.5) / len(d_ious), 4)
     return out
+
+
+def _phase_dag_item_score(r: Dict[str, Any]) -> float:
+    """Always compute DAG score (1.0 exact, 0.3 adjacent, 0.0 else) for apples-to-apples reporting."""
+    if r.get("is_correct"):
+        return 1.0
+    gt = r.get("ground_truth")
+    gt_pid = (
+        normalize_phase(gt.get("phase_id", gt.get("phase")))
+        if isinstance(gt, dict)
+        else normalize_phase(gt)
+    )
+    parsed = r.get("parsed")
+    pred_pid = None
+    if isinstance(parsed, dict):
+        ans = parsed.get("answer")
+        if isinstance(ans, dict):
+            pred_pid = normalize_phase(ans.get("phase_id", ans.get("phase")))
+            if pred_pid is None:
+                pred_pid = normalize_phase_name(ans.get("phase_name", ""))
+        elif isinstance(ans, str):
+            pred_pid = normalize_phase(ans) or normalize_phase_name(ans)
+    if gt_pid and pred_pid and pred_pid in CATARACT_PHASE_DAG.get(gt_pid, set()):
+        return 0.3
+    return 0.0
 
 
 def summarize_predictions(results: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -229,7 +277,7 @@ def summarize_predictions(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         summary["phase"] = {
             "n": len(ph_items),
             "exact_acc": round(sum(1 for r in ph_items if r["is_correct"]) / len(ph_items), 4),
-            "dag_score": round(sum(r["task_reward"] for r in ph_items) / len(ph_items), 4),
+            "dag_score": round(sum(_phase_dag_item_score(r) for r in ph_items) / len(ph_items), 4),
             "per_class_recall": {
                 pid: {
                     "correct": per_cls_hit[pid],
@@ -244,7 +292,7 @@ def summarize_predictions(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             summary["phase_orig_only"] = {
                 "n": len(orig_ph),
                 "exact_acc": round(sum(1 for r in orig_ph if r["is_correct"]) / len(orig_ph), 4),
-                "dag_score": round(sum(r["task_reward"] for r in orig_ph) / len(orig_ph), 4),
+                "dag_score": round(sum(_phase_dag_item_score(r) for r in orig_ph) / len(orig_ph), 4),
             }
 
     bd_items = by_qt.get("boundary_detection", [])

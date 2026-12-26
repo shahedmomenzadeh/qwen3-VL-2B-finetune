@@ -201,7 +201,21 @@ def upload_merged_model(
         repo_id=model_repo,
         repo_type="model",
         commit_message=msg,
-        ignore_patterns=["optimizer.pt", "scheduler.pt", "__pycache__/*", "*.pyc", "*.tmp.*"],
+        ignore_patterns=[
+            "optimizer.pt",
+            "**/optimizer.pt",
+            "scheduler.pt",
+            "**/scheduler.pt",
+            "rng_state.pth",
+            "**/rng_state.pth",
+            "checkpoint-*",
+            "checkpoint-*/**",
+            "runs",
+            "runs/**",
+            "__pycache__/*",
+            "*.pyc",
+            "*.tmp.*",
+        ],
     )
 
     if log_dir:
@@ -268,6 +282,7 @@ def maybe_resume_from_hub(
     local_checkpoints_dir: str,
     token: Optional[str] = None,
     difficulty_cache_path: Optional[str] = None,
+    run_log_dir: Optional[str] = None,
 ) -> Optional[str]:
     """
     Check both local disk and HF Hub runs_repo for the newest resumable checkpoint.
@@ -356,6 +371,24 @@ def maybe_resume_from_hub(
                 os.makedirs(os.path.dirname(os.path.abspath(difficulty_cache_path)), exist_ok=True)
                 shutil.copy2(ckpt_dc, difficulty_cache_path)
                 logger.info("Restored DifficultyCache from %s -> %s", ckpt_dc, difficulty_cache_path)
+
+        # Preserve prior metrics.jsonl on fresh-runtime resume so new rows append instead of overwriting
+        if run_log_dir:
+            local_metrics = Path(run_log_dir) / "metrics.jsonl"
+            if not local_metrics.exists():
+                try:
+                    remote_metrics = f"{stage_name}/logs/metrics.jsonl"
+                    dl_metrics = hf_hub_download(
+                        repo_id=runs_repo,
+                        filename=remote_metrics,
+                        repo_type="dataset",
+                        token=tok,
+                    )
+                    local_metrics.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dl_metrics, local_metrics)
+                    logger.info("Restored prior metrics.jsonl from %s/%s -> %s", runs_repo, remote_metrics, local_metrics)
+                except Exception:
+                    pass
 
         logger.info("Ready to resume from Hub checkpoint: %s", dst_ckpt)
         return str(dst_ckpt.resolve())

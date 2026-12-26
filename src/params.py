@@ -118,13 +118,13 @@ class GRPOArguments(TrainingArguments):
 
     # Core RLVR settings
     num_generations: int = field(
-        default=8,
+        default=6,
         metadata={"help": "Number of generations per prompt to sample for relative policy optimization."}
     )
     beta: float = field(
-        default=0.0,
+        default=0.015,
         metadata={
-            "help": "KL coefficient. Default 0.0 (DAPO/SAPO best practice; skips ref forward to save VRAM/compute)."
+            "help": "KL coefficient anchoring policy to SFT reference (default 0.015; cheap & exact in LoRA mode)."
         },
     )
     rl_loss_type: str = field(
@@ -160,21 +160,33 @@ class GRPOArguments(TrainingArguments):
         default=-0.2,
         metadata={"help": "Explicit negative reward for invalid JSON / schema / short reasoning (P0-5 fix)."}
     )
+    phase_dag_partial_credit: float = field(
+        default=0.0,
+        metadata={"help": "Optional partial credit for DAG-adjacent phase predictions (default 0.0 to prevent P02 hub hacking)."}
+    )
 
     # Zero-variance elimination & multimodal grounding
     enable_greso: bool = field(default=True, metadata={"help": "Enable GRESO pre-rollout difficulty caching."})
     greso_easy_replay_prob: float = field(default=0.10, metadata={"help": "Anchor replay probability for saturated prompts."})
     greso_ema_alpha: float = field(default=0.3, metadata={"help": "EMA smoothing factor for DifficultyCache pass rate."})
+    greso_min_obs_before_skip: int = field(
+        default=1,
+        metadata={"help": "Minimum observations per prompt before GRESO skips saturated prompts (1 activates skipping on epoch 2)."}
+    )
     enable_luffy: bool = field(default=True, metadata={"help": "Enable LUFFY off-policy reference trace rescue on all-fail groups."})
     luffy_gamma: float = field(default=0.1, metadata={"help": "LUFFY policy-shaping smoothing gamma: f(p)=p/(p+gamma)."})
     enable_ssr: bool = field(default=True, metadata={"help": "Enable SSR verified-trace replay cache on all-fail groups."})
     noisy_rollout_prob: float = field(
-        default=0.5,
+        default=0.35,
         metadata={"help": "Probability of applying annealed visual perturbation to half of rollout group (NoisyRollout)."}
     )
     papo_weight: float = field(
-        default=0.05,
-        metadata={"help": "Weight for PAPO implicit perception KL contrasting intact vs masked video."}
+        default=0.0,
+        metadata={"help": "Weight for PAPO perception contrast (disabled by default; try 0.005-0.01 with papo_loss_mode=margin)."}
+    )
+    papo_loss_mode: str = field(
+        default="margin",
+        metadata={"help": "PAPO perception loss formulation: margin (one-sided hinge pushing lp_clean >= lp_mask + 1) | k3_legacy."}
     )
     papo_mask_ratio: float = field(
         default=0.6,

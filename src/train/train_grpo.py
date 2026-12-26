@@ -260,6 +260,7 @@ def train():
             local_checkpoints_dir=training_args.output_dir,
             token=os.environ.get("HF_TOKEN"),
             difficulty_cache_path=dc_path,
+            run_log_dir=training_args.run_log_dir or os.path.join(training_args.output_dir, "logs"),
         )
     elif list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         resume_ckpt = True

@@ -374,9 +374,11 @@ def _probe_single_video(full_path: str) -> Optional[Dict[str, Any]]:
 def build_video_meta_cache(
     requests: List[Tuple[str, str, str]],
     max_workers: int = 8,
+    existing_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Probe unique (tag, rel_path, full_path) entries in parallel.
+    Reuses valid entries from `existing_cache` when available to avoid redundant probing.
     Saves both `f"{tag}::{rel_path}"` and (when unambiguous) `rel_path` keys.
     """
     seen_full: Dict[str, Tuple[str, str]] = {}
@@ -387,22 +389,35 @@ def build_video_meta_cache(
             seen_full[key] = (rel_p, full_p)
             unique_items.append((key, rel_p, full_p))
 
-    print(f"[prepare_opt] Probing metadata for {len(unique_items)} unique video files (workers={max_workers})...")
-    cache: Dict[str, Dict[str, Any]] = {}
+    cache: Dict[str, Dict[str, Any]] = dict(existing_cache) if existing_cache else {}
     rel_conflict: Dict[str, set] = defaultdict(set)
     full_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
-    unique_fulls = sorted({fp for _, _, fp in unique_items})
-    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        futs = {pool.submit(_probe_single_video, fp): fp for fp in unique_fulls}
-        for i, fut in enumerate(as_completed(futs), 1):
-            fp = futs[fut]
-            try:
-                full_cache[fp] = fut.result()
-            except Exception:
-                full_cache[fp] = None
-            if i % 500 == 0 or i == len(unique_fulls):
-                print(f"  probed {i}/{len(unique_fulls)} files...")
+    to_probe_fulls = set()
+    reused = 0
+    for tagged_key, rel_p, full_p in unique_items:
+        cached = cache.get(tagged_key)
+        if isinstance(cached, dict) and cached.get("total_frames", 0) > 0 and cached.get("duration_sec", 0) > 0:
+            full_cache[full_p] = cached
+            reused += 1
+        else:
+            to_probe_fulls.add(full_p)
+
+    unique_fulls = sorted(to_probe_fulls)
+    if unique_fulls:
+        print(f"[prepare_opt] Probing metadata for {len(unique_fulls)} new video files ({reused} reused from cache, workers={max_workers})...")
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+            futs = {pool.submit(_probe_single_video, fp): fp for fp in unique_fulls}
+            for i, fut in enumerate(as_completed(futs), 1):
+                fp = futs[fut]
+                try:
+                    full_cache[fp] = fut.result()
+                except Exception:
+                    full_cache[fp] = None
+                if i % 500 == 0 or i == len(unique_fulls):
+                    print(f"  probed {i}/{len(unique_fulls)} files...")
+    else:
+        print(f"[prepare_opt] Reused all {reused} video metadata entries from existing cache (0 new probes).")
 
     for tagged_key, rel_p, full_p in unique_items:
         meta = full_cache.get(full_p)
@@ -417,17 +432,35 @@ def build_video_meta_cache(
         if meta is not None and len(rel_conflict[rel_p]) == 1 and rel_p not in cache:
             cache[rel_p] = meta
 
-    print(f"[prepare_opt] Video meta cache populated: {len(full_cache)} probed, {sum(1 for v in full_cache.values() if v)} ok.")
+    print(f"[prepare_opt] Video meta cache populated: {len(full_cache)} total, {sum(1 for v in full_cache.values() if v)} ok.")
     return cache
 
 
 def load_ph_clip_metadata(sft_dir: str, split: str) -> List[Dict[str, Any]]:
-    """Read labeled PH_* clip metadata (`clip_*.jsonl`, excluding `clip_*_sft.jsonl`)."""
+    """
+    Read labeled PH_* clip metadata (`clip_*.jsonl`, excluding `clip_*_sft.jsonl`).
+    Also enriches missing `visual_description` from sibling `clip_*_sft.jsonl` so LUFFY
+    rescues receive genuine critic-accepted visual descriptions instead of empty templates.
+    """
     records: List[Dict[str, Any]] = []
     pattern = os.path.join(sft_dir, split, "PH_*", "clip_*.jsonl")
     for fp in sorted(glob.glob(pattern)):
         if fp.endswith("_sft.jsonl") or fp.endswith("_grpo.jsonl"):
             continue
+        sibling_desc = ""
+        sft_fp = fp[:-len(".jsonl")] + "_sft.jsonl"
+        if os.path.isfile(sft_fp):
+            try:
+                with open(sft_fp, "r", encoding="utf-8") as sf:
+                    s_line = sf.readline().strip()
+                    if s_line:
+                        sd = json.loads(s_line)
+                        msgs = sd.get("messages") or []
+                        if len(msgs) >= 2 and isinstance(msgs[1], dict):
+                            sibling_desc = str(msgs[1].get("content", "")).strip()
+            except Exception:
+                sibling_desc = ""
+
         with open(fp, "r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -439,6 +472,8 @@ def load_ph_clip_metadata(sft_dir: str, split: str) -> List[Dict[str, Any]]:
                 vpath = str(d.get("video_path", "")).strip()
                 if not vpath:
                     continue
+                if not str(d.get("visual_description") or "").strip() and sibling_desc:
+                    d["visual_description"] = sibling_desc
                 rel = f"{split}/{vpath}"
                 d["_rel_path"] = rel
                 d["_split"] = split
@@ -824,16 +859,25 @@ def _convert_grpo_temporal_to_sft_coldstart(rec: Dict[str, Any]) -> Dict[str, An
 
 
 def _compute_blind_temporal_baselines(phase_samples: Sequence[Dict[str, Any]]) -> Dict[str, float]:
-    """Compute blind constant-guess baseline rewards for boundary_detection and temporal_localization."""
+    """Compute constant-guess and duration-aware blind baselines for boundary & temporal tasks."""
     b_ts: List[float] = []
+    b_pairs: List[Tuple[float, float]] = []
     t_iv: List[Tuple[float, float]] = []
+    t_triples: List[Tuple[float, float, float]] = []
     for r in phase_samples:
         qt = r.get("question_type")
         ans = r.get("correct_answer")
+        dur = r.get("duration_sec")
         if qt == "boundary_detection" and isinstance(ans, dict) and "timestamp" in ans:
-            b_ts.append(float(ans["timestamp"]))
+            gt_t = float(ans["timestamp"])
+            b_ts.append(gt_t)
+            if dur is not None and float(dur) > 0.0:
+                b_pairs.append((gt_t, float(dur)))
         elif qt == "temporal_localization" and isinstance(ans, dict) and "start" in ans and "end" in ans:
-            t_iv.append((float(ans["start"]), float(ans["end"])))
+            gs, ge = float(ans["start"]), float(ans["end"])
+            t_iv.append((gs, ge))
+            if dur is not None and float(dur) > 0.0:
+                t_triples.append((gs, ge, float(dur)))
 
     out: Dict[str, float] = {}
     if b_ts:
@@ -843,6 +887,12 @@ def _compute_blind_temporal_baselines(phase_samples: Sequence[Dict[str, Any]]) -
         out["boundary_blind_exp_reward"] = round(
             sum(math.exp(-abs(t - med) / 1.5) for t in b_ts) / len(b_ts), 4
         )
+    if b_pairs:
+        errs = [abs(0.34 * d - t) for t, d in b_pairs]
+        out["boundary_dur_blind_exp_reward"] = round(
+            sum(math.exp(-e / 1.5) for e in errs) / len(errs), 4
+        )
+        out["boundary_dur_blind_mae_sec"] = round(sum(errs) / len(errs), 4)
     if t_iv:
         ms = sorted(x[0] for x in t_iv)[len(t_iv) // 2]
         me = sorted(x[1] for x in t_iv)[len(t_iv) // 2]
@@ -854,6 +904,17 @@ def _compute_blind_temporal_baselines(phase_samples: Sequence[Dict[str, Any]]) -
         out["temporal_median_start"] = round(ms, 3)
         out["temporal_median_end"] = round(me, 3)
         out["temporal_blind_avg_tiou"] = round(sum(ious) / len(ious), 4)
+    if t_triples:
+        d_ious = []
+        for gs, ge, d in t_triples:
+            ps, pe = 8.4, max(9.4, d - 1.0)
+            inter = max(0.0, min(pe, ge) - max(ps, gs))
+            union = (pe - ps) + (ge - gs) - inter
+            d_ious.append((inter / union) if union > 0 else 0.0)
+        out["temporal_dur_blind_avg_tiou"] = round(sum(d_ious) / len(d_ious), 4)
+        out["temporal_dur_blind_tiou_at_05"] = round(
+            sum(1 for v in d_ious if v >= 0.5) / len(d_ious), 4
+        )
     return out
 
 
@@ -907,6 +968,12 @@ def main():
     ap.add_argument("--sft-mcq-json-prob", type=float, default=1.0, help="Probability of formatting SFT MCQs in unified RL JSON schema.")
     ap.add_argument("--supplement-val-missing-phases", action="store_true", default=True, help="Add missing P01/P05/P11/P13 Validation PH_* clips to grpo_val.json.")
     ap.add_argument("--no-supplement-val-missing-phases", dest="supplement_val_missing_phases", action="store_false")
+    ap.add_argument("--grpo-expand-ph-clips", action="store_true", default=True, help="Expand GRPO Train with unused disjoint critic-accepted PH_* clips across P01..P13.")
+    ap.add_argument("--no-grpo-expand-ph-clips", dest="grpo_expand_ph_clips", action="store_false")
+    ap.add_argument("--grpo-ph-per-phase", type=int, default=55, help="Max non-SFT-reserved PH_* clips per phase added to GRPO Train.")
+    ap.add_argument("--grpo-mcq-step-keep", type=float, default=0.60, help="Retention fraction for step_identification MCQs in GRPO Train.")
+    ap.add_argument("--grpo-mcq-inst-keep", type=float, default=0.35, help="Retention fraction for instrument_identification MCQs in GRPO Train.")
+    ap.add_argument("--grpo-mcq-vis-keep", type=float, default=0.35, help="Retention fraction for visual_observation MCQs in GRPO Train.")
     ap.add_argument("--skip-video-probe", action="store_true", help="Skip OpenCV/decord metadata probing.")
     ap.add_argument("--max-workers", type=int, default=8)
     args = ap.parse_args()
@@ -1097,6 +1164,52 @@ def main():
                     val_sup_added.append(rec)
         grpo_va_ph.extend(val_sup_added)
 
+    # ── 7b. Rebalance GRPO Train with separate RNG (keeps SFT/Val/Test byte-for-byte identical!) ──
+    rebal_rng = random.Random(args.seed + 1009)
+    grpo_ph_expanded: List[Dict[str, Any]] = []
+    if args.grpo_expand_ph_clips and args.grpo_ph_per_phase > 0:
+        already_used_grpo_ph = set(grpo_ph_meta_reserved) | {
+            r["video"] for r in grpo_tr_ph if r.get("video")
+        }
+        for pid in sorted(PHASE_ID_TO_NAME):
+            cands = [
+                m for m in by_phase_tr.get(pid, [])
+                if m["_rel_path"] not in already_used_grpo_ph
+                and os.path.exists(os.path.join(grpo_dir, m["_rel_path"]))
+            ]
+            rebal_rng.shuffle(cands)
+            for idx, m in enumerate(cands[: args.grpo_ph_per_phase]):
+                tt = (
+                    "timestamp_to_phase"
+                    if (idx % 2 == 1 and float(m.get("duration_sec") or 0.0) >= 4.0)
+                    else "contextual_phase_recognition"
+                )
+                rec = build_ph_json_coldstart_sample(
+                    m, tt, rebal_rng, sample_id_prefix="grpo_exp_ph", for_grpo=True
+                )
+                grpo_ph_expanded.append(rec)
+                already_used_grpo_ph.add(m["_rel_path"])
+        grpo_tr_ph.extend(grpo_ph_expanded)
+
+    keep_fracs = {
+        "step_identification": max(0.0, min(1.0, float(args.grpo_mcq_step_keep))),
+        "instrument_identification": max(0.0, min(1.0, float(args.grpo_mcq_inst_keep))),
+        "visual_observation": max(0.0, min(1.0, float(args.grpo_mcq_vis_keep))),
+    }
+    grpo_tr_mcq_before_ds = len(grpo_tr_mcq)
+    if any(v < 1.0 for v in keep_fracs.values()):
+        kept_mcq: List[Dict[str, Any]] = []
+        by_qt_mcq: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in grpo_tr_mcq:
+            by_qt_mcq[str(r.get("question_type", "unknown"))].append(r)
+        for qt in sorted(by_qt_mcq):
+            pool = list(by_qt_mcq[qt])
+            rebal_rng.shuffle(pool)
+            frac = keep_fracs.get(qt, 1.0)
+            n_keep = int(round(len(pool) * frac))
+            kept_mcq.extend(pool[:n_keep])
+        grpo_tr_mcq = kept_mcq
+
     grpo_train = grpo_tr_mcq + grpo_tr_ph
     grpo_val = grpo_va_mcq + grpo_va_ph
     grpo_test = grpo_te_mcq + grpo_te_ph
@@ -1143,6 +1256,16 @@ def main():
 
     meta_cache: Dict[str, Dict[str, Any]] = {}
     if not args.skip_video_probe:
+        existing_cache: Dict[str, Dict[str, Any]] = {}
+        existing_cache_path = os.path.join(out_dir, "video_meta_cache.json")
+        if os.path.isfile(existing_cache_path):
+            try:
+                with open(existing_cache_path, "r", encoding="utf-8") as cf:
+                    loaded = json.load(cf)
+                if isinstance(loaded, dict):
+                    existing_cache = loaded
+            except Exception:
+                existing_cache = {}
         probe_reqs: List[Tuple[str, str, str]] = []
         for r in sft_train + sft_val:
             if r.get("video_root_tag") == "grpo":
@@ -1151,7 +1274,9 @@ def main():
                 probe_reqs.append(("sft", r["video"], os.path.join(sft_dir, r["video"])))
         for r in grpo_train + grpo_val + grpo_test:
             probe_reqs.append(("grpo", r["video"], os.path.join(grpo_dir, r["video"])))
-        meta_cache = build_video_meta_cache(probe_reqs, max_workers=args.max_workers)
+        meta_cache = build_video_meta_cache(
+            probe_reqs, max_workers=args.max_workers, existing_cache=existing_cache
+        )
         _attach_durations(grpo_train, meta_cache, "grpo")
         _attach_durations(grpo_val, meta_cache, "grpo")
         _attach_durations(grpo_test, meta_cache, "grpo")
@@ -1192,6 +1317,9 @@ def main():
             "grpo_test_by_qtype": dict(sorted(Counter(r["question_type"] for r in grpo_test).items())),
             "grpo_val_ph_supplement_added": len(val_sup_added),
             "grpo_train_ph_supplement_added": len(grpo_ph_added),
+            "grpo_train_ph_expanded_added": len(grpo_ph_expanded),
+            "grpo_train_mcq_before_downsample": grpo_tr_mcq_before_ds,
+            "grpo_train_mcq_after_downsample": len(grpo_tr_mcq),
             "coldstart_temporal_moved_to_sft": len(coldstart_temporal_sft),
             "coldstart_ph_json_added_to_sft": len(coldstart_ph_sft),
         },

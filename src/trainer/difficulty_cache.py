@@ -26,7 +26,7 @@ class DifficultyCache:
         frontier_low: float = 0.2,
         frontier_high: float = 0.8,
         saturated_thresh: float = 0.95,
-        min_obs_before_skip: int = 2,
+        min_obs_before_skip: int = 1,
         max_ssr_entries: int = 4096,
         seed: int = 42,
     ):

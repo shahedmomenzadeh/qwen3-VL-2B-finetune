@@ -178,6 +178,7 @@ class QwenGRPOTrainer(Trainer):
         self.overlong_penalty_max = float(getattr(self.args, "overlong_penalty_max", 0.5))
         self.clip_cov_ratio = float(getattr(self.args, "clip_cov_ratio", 0.0) or 0.0)
         self.invalid_format_penalty = float(getattr(self.args, "invalid_format_penalty", -0.2))
+        self.phase_dag_partial_credit = float(getattr(self.args, "phase_dag_partial_credit", 0.0) or 0.0)
 
         # Sampling params (previously parsed but ignored!)
         self.temperature = float(getattr(self.args, "temperature", 1.05))
@@ -190,11 +191,13 @@ class QwenGRPOTrainer(Trainer):
         self.enable_greso = bool(getattr(self.args, "enable_greso", True))
         self.greso_easy_replay_prob = float(getattr(self.args, "greso_easy_replay_prob", 0.10))
         self.greso_ema_alpha = float(getattr(self.args, "greso_ema_alpha", 0.3))
+        self.greso_min_obs_before_skip = max(1, int(getattr(self.args, "greso_min_obs_before_skip", 1) or 1))
         self.enable_luffy = bool(getattr(self.args, "enable_luffy", True))
         self.luffy_gamma = float(getattr(self.args, "luffy_gamma", 0.1))
         self.enable_ssr = bool(getattr(self.args, "enable_ssr", True))
         self.noisy_rollout_prob = float(getattr(self.args, "noisy_rollout_prob", 0.5))
-        self.papo_weight = float(getattr(self.args, "papo_weight", 0.05))
+        self.papo_weight = float(getattr(self.args, "papo_weight", 0.0))
+        self.papo_loss_mode = str(getattr(self.args, "papo_loss_mode", "margin") or "margin").strip().lower()
         self.papo_mask_ratio = float(getattr(self.args, "papo_mask_ratio", 0.6))
         self.t_grpo_bonus = float(getattr(self.args, "t_grpo_bonus", 0.25))
         self.t_grpo_mu = float(getattr(self.args, "t_grpo_mu", 0.8))
@@ -217,6 +220,7 @@ class QwenGRPOTrainer(Trainer):
         self.difficulty_cache = DifficultyCache(
             ema_alpha=self.greso_ema_alpha,
             easy_replay_prob=self.greso_easy_replay_prob,
+            min_obs_before_skip=self.greso_min_obs_before_skip,
             seed=seed,
         )
         if self.difficulty_cache_path and os.path.exists(self.difficulty_cache_path):
@@ -549,7 +553,7 @@ class QwenGRPOTrainer(Trainer):
             if slice_loss is not None:
                 total = slice_loss.detach() if total is None else total + slice_loss.detach()
 
-        return (total * gas) if total is not None else torch.tensor(0.0, device=self.args.device)
+        return total if total is not None else torch.tensor(0.0, device=self.args.device)
 
     def _run_slice_training(self, model, inputs, scale_div: float = 1.0) -> torch.Tensor:
         self._current_scale_div = max(float(scale_div), 1.0)
@@ -666,10 +670,12 @@ class QwenGRPOTrainer(Trainer):
         advantages: torch.Tensor,
         completion_mask: torch.Tensor,
         luffy_row_mask: torch.Tensor,
+        row_weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
         Computes per-token RLVR policy loss for `sapo`, `dapo`, `gspo`, `cispo`, or `grpo`,
-        with optional Clip-Cov detachment and LUFFY off-policy shaping f(p) = p/(p+gamma).
+        with optional Clip-Cov detachment, per-row GRESO weighting, and LUFFY off-policy
+        shaping f(p) = p/(p+gamma).
         """
         device = per_token_logps.device
         adv_exp = advantages.unsqueeze(-1)  # (BG, 1)
@@ -733,8 +739,14 @@ class QwenGRPOTrainer(Trainer):
                 pg_mask = completion_mask * (~drop_grad).float()
                 clip_cov_frac = float(drop_grad.float().sum().item() / max(1.0, completion_mask.sum().item()))
 
-        denom = pg_mask.sum().clamp_min(1.0)
-        policy_loss = (tok_loss * pg_mask).sum() / denom
+        if row_weights is not None:
+            w_exp = row_weights.to(device=device, dtype=pg_mask.dtype).unsqueeze(-1)
+            weighted_mask = pg_mask * w_exp
+            denom = weighted_mask.sum().clamp_min(1.0)
+            policy_loss = (tok_loss * weighted_mask).sum() / denom
+        else:
+            denom = pg_mask.sum().clamp_min(1.0)
+            policy_loss = (tok_loss * pg_mask).sum() / denom
 
         with torch.no_grad():
             valid_ratio = ratio[completion_mask.bool()] if completion_mask.sum() > 0 else ratio.view(-1)
@@ -774,16 +786,29 @@ class QwenGRPOTrainer(Trainer):
         sample_ids = [str(s) for s in inputs.get("sample_ids", [f"s_{i}" for i in range(batch_size)])]
         durations_sec = list(inputs.get("durations_sec", [None] * batch_size))
 
-        # ── GRESO Pre-Rollout Filtering (single-prompt fast path) ────────────
-        greso_weight = 1.0
-        if self.enable_greso and batch_size == 1:
-            should_skip, greso_weight = self.difficulty_cache.should_skip_or_weight(
-                sample_ids[0], rng=self._rng
-            )
-            if should_skip:
-                self._record_metric("greso_skipped_frac", 1.0)
+        # ── GRESO Pre-Rollout Filtering (supports any batch_size >= 1) ───────
+        greso_prompt_skips = [False] * batch_size
+        greso_prompt_weights = [1.0] * batch_size
+        if self.enable_greso:
+            for bi in range(batch_size):
+                sk, w = self.difficulty_cache.should_skip_or_weight(sample_ids[bi], rng=self._rng)
+                greso_prompt_skips[bi] = bool(sk)
+                greso_prompt_weights[bi] = 0.0 if sk else float(w)
+            skip_frac = sum(1.0 for sk in greso_prompt_skips if sk) / max(1, batch_size)
+            self._record_metric("greso_skipped_frac", skip_frac)
+            if all(greso_prompt_skips):
                 return torch.tensor(0.0, device=device)
-            self._record_metric("greso_skipped_frac", 0.0)
+
+        greso_row_weights = torch.tensor(
+            [w for w in greso_prompt_weights for _ in range(G)],
+            dtype=torch.float32,
+            device=device,
+        )
+        active_prompt_mask = torch.tensor(
+            [not sk for sk in greso_prompt_skips],
+            dtype=torch.bool,
+            device=device,
+        )
 
         forward_kwargs: Dict[str, Any] = {}
         has_video = "pixel_values_videos" in inputs
@@ -899,6 +924,7 @@ class QwenGRPOTrainer(Trainer):
             max_comp_tokens=self.max_completion_length,
             overlong_buffer_tokens=self.overlong_buffer_tokens,
             overlong_penalty_max=self.overlong_penalty_max,
+            phase_dag_partial_credit=self.phase_dag_partial_credit,
         )
 
         # ── Step 3: Update DifficultyCache + SSR / LUFFY All-Fail Rescue ─────
@@ -910,6 +936,8 @@ class QwenGRPOTrainer(Trainer):
         new_comp_rows: List[torch.Tensor] = [completion_ids[r] for r in range(batch_size * G)]
 
         for bi in range(batch_size):
+            if greso_prompt_skips[bi]:
+                continue
             sl = slice(bi * G, (bi + 1) * G)
             grp_rds = reward_dicts[sl]
             grp_rewards = [rd["total_reward"] for rd in grp_rds]
@@ -930,8 +958,13 @@ class QwenGRPOTrainer(Trainer):
                 is_correct_flags=grp_flags,
             )
 
-            # All-fail group rescue (SSR first, then LUFFY from reference_reasoning)
-            is_all_fail = (not any(grp_flags)) and (max(grp_task_r) <= 0.05)
+            # All-fail group rescue (SSR first, then LUFFY from reference_reasoning).
+            # For discrete MCQ/phase tasks, trigger whenever exact accuracy is 0% so DAG partial credit never blocks rescue.
+            qt_i = (question_types[bi] or "").strip().lower()
+            if qt_i in (_MCQ_QTYPES | _PHASE_QTYPES):
+                is_all_fail = not any(grp_flags)
+            else:
+                is_all_fail = (not any(grp_flags)) and (max(grp_task_r) <= 0.15)
             if is_all_fail and G >= 2 and (self.enable_ssr or self.enable_luffy):
                 rescue_text = None
                 src_tag = None
@@ -970,6 +1003,7 @@ class QwenGRPOTrainer(Trainer):
                         max_comp_tokens=self.max_completion_length,
                         overlong_buffer_tokens=self.overlong_buffer_tokens,
                         overlong_penalty_max=self.overlong_penalty_max,
+                        phase_dag_partial_credit=self.phase_dag_partial_credit,
                     )[0]
                     reward_dicts[row_idx] = rescued_rd
                     completion_texts[row_idx] = rescue_text
@@ -1018,8 +1052,9 @@ class QwenGRPOTrainer(Trainer):
         self._record_metric("truncated_frac", float(is_trunc.float().mean().item()))
         self._record_metric("comp_len_mean", float(completion_mask.sum(dim=-1).float().mean().item()))
 
-        # Compute advantages
+        # Compute advantages (zero out any GRESO-skipped prompts)
         advantages_grouped = self._compute_advantages(rewards_grouped, std_mask, sample_ids)
+        advantages_grouped = advantages_grouped * active_prompt_mask.unsqueeze(-1).to(advantages_grouped.dtype)
         advantages = advantages_grouped.view(-1)
 
         # ── P1-9 Fix: Skip backward on zero-variance groups when no active signal ──
@@ -1046,6 +1081,8 @@ class QwenGRPOTrainer(Trainer):
         if has_video and self.t_grpo_bonus > 0.0 and comp_len > 0:
             temp_rows = []
             for bi in range(batch_size):
+                if greso_prompt_skips[bi]:
+                    continue
                 qt_l = (question_types[bi] or "").strip().lower()
                 if qt_l not in _TEMPORAL_QTYPES:
                     continue
@@ -1120,13 +1157,15 @@ class QwenGRPOTrainer(Trainer):
                     completion_mask, comp_len, full_forward_kwargs, autocast_ctx,
                 )
 
-        # ── PAPO Masked-Video Logprobs (no_grad baseline on best positive row) ──
+        # ── PAPO Masked-Video Logprobs (no_grad baseline on best positive-advantage row) ──
         papo_sel_idx = None
         papo_logp_mask = None
         if has_video and self.papo_weight > 0.0 and comp_len > 0:
             pos_rows = [
                 r for r in range(batch_size * G)
-                if (advantages[r].item() > 0.0 or reward_dicts[r]["is_correct"]) and (not luffy_row_mask[r].item())
+                if (advantages[r].item() > 0.0)
+                and (not luffy_row_mask[r].item())
+                and (not greso_prompt_skips[r // G])
             ]
             if pos_rows:
                 best_r = max(pos_rows, key=lambda r: rewards_list[r])
@@ -1176,30 +1215,43 @@ class QwenGRPOTrainer(Trainer):
                 advantages=advantages,
                 completion_mask=pg_completion_mask,
                 luffy_row_mask=luffy_row_mask,
+                row_weights=greso_row_weights if self.enable_greso else None,
             )
 
-            loss_step = policy_loss * float(greso_weight)
+            loss_step = policy_loss
 
-            # Optional KL penalty (only when beta > 0)
+            # Optional KL penalty (only when beta > 0; exclude GRESO-skipped rows)
             approx_kl_val = 0.0
             if ref_per_token_logps is not None:
+                kl_mask = completion_mask
+                if self.enable_greso and any(greso_prompt_skips):
+                    active_rows = (greso_row_weights > 0.0).to(kl_mask.dtype).unsqueeze(-1)
+                    kl_mask = kl_mask * active_rows
                 log_ratio_ref = torch.clamp(ref_per_token_logps - per_token_logps, min=-20.0, max=20.0)
-                per_token_kl = (torch.exp(log_ratio_ref) - log_ratio_ref - 1.0) * completion_mask
-                denom_kl = completion_mask.sum().clamp_min(1.0)
+                per_token_kl = (torch.exp(log_ratio_ref) - log_ratio_ref - 1.0) * kl_mask
+                denom_kl = kl_mask.sum().clamp_min(1.0)
                 approx_kl = per_token_kl.sum() / denom_kl
                 approx_kl_val = float(approx_kl.detach().item())
                 loss_step = loss_step + self.beta * approx_kl
 
-            # Optional PAPO implicit perception KL (push pi(o|V) away from pi(o|V_mask) on positive completions)
+            # Optional PAPO perception contrast on best positive-advantage completion.
+            # Default "margin" mode is strictly one-sided (only pushes lp_clean UP toward lp_mask + 1.0).
             papo_kl_val = 0.0
             if papo_sel_idx is not None and papo_logp_mask is not None:
                 lp_clean_sel = per_token_logps[papo_sel_idx : papo_sel_idx + 1]
                 m_sel = completion_mask[papo_sel_idx : papo_sel_idx + 1]
-                delta_papo = torch.clamp(papo_logp_mask - lp_clean_sel, min=-10.0, max=10.0)
-                k3_papo = (torch.exp(delta_papo) - delta_papo - 1.0).clamp(max=2.0) * m_sel
-                papo_kl = k3_papo.sum() / m_sel.sum().clamp_min(1.0)
-                papo_kl_val = float(papo_kl.detach().item())
-                loss_step = loss_step - self.papo_weight * papo_kl
+                if self.papo_loss_mode == "k3_legacy":
+                    delta_papo = torch.clamp(papo_logp_mask - lp_clean_sel, min=-10.0, max=10.0)
+                    k3_papo = (torch.exp(delta_papo) - delta_papo - 1.0).clamp(max=2.0) * m_sel
+                    papo_kl = k3_papo.sum() / m_sel.sum().clamp_min(1.0)
+                    papo_kl_val = float(papo_kl.detach().item())
+                    loss_step = loss_step - self.papo_weight * papo_kl
+                else:
+                    margin_gap = lp_clean_sel - papo_logp_mask  # positive when clean video beats masked video
+                    papo_hinge = F.relu(1.0 - margin_gap).clamp(max=2.0) * m_sel
+                    papo_loss = papo_hinge.sum() / m_sel.sum().clamp_min(1.0)
+                    papo_kl_val = float(papo_loss.detach().item())
+                    loss_step = loss_step + self.papo_weight * papo_loss
 
             if self.num_ppo_epochs > 1:
                 loss_step = loss_step / float(self.num_ppo_epochs)
@@ -1296,6 +1348,7 @@ class QwenGRPOTrainer(Trainer):
             ground_truths=correct_answers,
             durations_sec=durations_sec,
             invalid_format_penalty=self.invalid_format_penalty,
+            phase_dag_partial_credit=self.phase_dag_partial_credit,
         )
         for qt, gt, rd, c_ids in zip(question_types, correct_answers, rds, completion_ids):
             rec: Dict[str, Any] = {

@@ -107,8 +107,8 @@ EPSILON_LOW="${EPSILON_LOW:-0.2}"
 EPSILON_HIGH="${EPSILON_HIGH:-0.28}"
 ADVANTAGE_SCALE="${ADVANTAGE_SCALE:-none}"      # none (Dr. GRPO) | batch | group
 NUM_PPO_EPOCHS="${NUM_PPO_EPOCHS:-1}"
-BETA="${BETA:-0.0}"
-NUM_GENERATIONS="${NUM_GENERATIONS:-8}"
+BETA="${BETA:-0.015}"
+NUM_GENERATIONS="${NUM_GENERATIONS:-6}"
 GRPO_MICRO_PROMPTS="${GRPO_MICRO_PROMPTS:-1}"
 MAX_COMP="${MAX_COMP:-512}"
 MASK_TRUNCATED="${MASK_TRUNCATED:-True}"
@@ -118,26 +118,29 @@ CLIP_COV_RATIO="${CLIP_COV_RATIO:-0.0}"
 TEMPERATURE="${TEMPERATURE:-1.05}"
 TOP_P="${TOP_P:-0.95}"
 INVALID_FORMAT_PENALTY="${INVALID_FORMAT_PENALTY:--0.2}"
+PHASE_DAG_PARTIAL_CREDIT="${PHASE_DAG_PARTIAL_CREDIT:-0.0}"
 USE_VLLM="${USE_VLLM:-False}"
 
 # Zero-Variance & Visual-Temporal Grounding Knobs
 ENABLE_GRESO="${ENABLE_GRESO:-True}"
 GRESO_EASY_REPLAY_PROB="${GRESO_EASY_REPLAY_PROB:-0.10}"
 GRESO_EMA_ALPHA="${GRESO_EMA_ALPHA:-0.3}"
+GRESO_MIN_OBS_BEFORE_SKIP="${GRESO_MIN_OBS_BEFORE_SKIP:-1}"
 ENABLE_LUFFY="${ENABLE_LUFFY:-True}"
 LUFFY_GAMMA="${LUFFY_GAMMA:-0.1}"
 ENABLE_SSR="${ENABLE_SSR:-True}"
-NOISY_ROLLOUT_PROB="${NOISY_ROLLOUT_PROB:-0.5}"
-PAPO_WEIGHT="${PAPO_WEIGHT:-0.05}"
+NOISY_ROLLOUT_PROB="${NOISY_ROLLOUT_PROB:-0.35}"
+PAPO_WEIGHT="${PAPO_WEIGHT:-0.0}"
+PAPO_LOSS_MODE="${PAPO_LOSS_MODE:-margin}"
 PAPO_MASK_RATIO="${PAPO_MASK_RATIO:-0.6}"
 T_GRPO_BONUS="${T_GRPO_BONUS:-0.25}"
 T_GRPO_MU="${T_GRPO_MU:-0.8}"
 
 # Batch / Schedule / Video
-EPOCHS="${EPOCHS:-1}"
+EPOCHS="${EPOCHS:-2}"
 BS="${BS:-2}"
 GAS="${GAS:-4}"
-LR="${LR:-5e-5}"
+LR="${LR:-2e-5}"
 LR_SCHEDULER="${LR_SCHEDULER:-cosine}"
 WARMUP_RATIO="${WARMUP_RATIO:-0.05}"
 WEIGHT_DECAY="${WEIGHT_DECAY:-0.0}"
@@ -147,7 +150,7 @@ MIN_PHASE_NFRAMES="${MIN_PHASE_NFRAMES:-50}"
 VIDEO_MIN="${VIDEO_MIN:-102400}"     # 100 * 32 * 32
 VIDEO_MAX="${VIDEO_MAX:-262144}"     # 256 * 32 * 32
 
-EVAL_STEPS="${EVAL_STEPS:-50}"
+EVAL_STEPS="${EVAL_STEPS:-100}"
 EVAL_MAX_SAMPLES="${EVAL_MAX_SAMPLES:-120}"
 SAVE_STEPS="${SAVE_STEPS:-25}"
 SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-3}"
@@ -201,10 +204,10 @@ mkdir -p "$GRPO_STAGE_DIR" "$LOG_DIR"
 log "=== GRPO v2 (SOTA RLVR) Configuration (A100 40 GB Native bf16) ==="
 log "  MODEL_ID=$MODEL_ID  GRPO_MODE=$GRPO_MODE  BITS=16 (bf16)"
 log "  LOSS=$RL_LOSS_TYPE  ADV_SCALE=$ADVANTAGE_SCALE  BETA=$BETA  G=$NUM_GENERATIONS  MAX_COMP=$MAX_COMP"
-log "  GRESO=$ENABLE_GRESO  LUFFY=$ENABLE_LUFFY  SSR=$ENABLE_SSR  NOISY=$NOISY_ROLLOUT_PROB"
-log "  PAPO_W=$PAPO_WEIGHT (mask=$PAPO_MASK_RATIO)  T_GRPO=$T_GRPO_BONUS (mu=$T_GRPO_MU)"
+log "  GRESO=$ENABLE_GRESO (min_obs=$GRESO_MIN_OBS_BEFORE_SKIP)  LUFFY=$ENABLE_LUFFY  SSR=$ENABLE_SSR  NOISY=$NOISY_ROLLOUT_PROB"
+log "  PAPO_W=$PAPO_WEIGHT (mode=$PAPO_LOSS_MODE, mask=$PAPO_MASK_RATIO)  PHASE_DAG=$PHASE_DAG_PARTIAL_CREDIT  T_GRPO=$T_GRPO_BONUS (mu=$T_GRPO_MU)"
 log "  NFRAMES=$NFRAMES (min_phase=$MIN_PHASE_NFRAMES)  VIDEO_MIN=$VIDEO_MIN  VIDEO_MAX=$VIDEO_MAX"
-log "  LR=$LR ($LR_SCHEDULER, warmup=$WARMUP_RATIO)  BS=$BS  GAS=$GAS"
+log "  LR=$LR ($LR_SCHEDULER, warmup=$WARMUP_RATIO)  BS=$BS  GAS=$GAS  MICRO=$GRPO_MICRO_PROMPTS"
 log "  SAVE_STEPS=$SAVE_STEPS  EVAL_STEPS=$EVAL_STEPS (max_samples=$EVAL_MAX_SAMPLES)"
 log "  HF_SYNC=$HF_SYNC_FLAG  AUTO_RESUME=$AUTO_RESUME_FLAG  RUNS_REPO=${HF_RUNS_REPO:-unset}  MODEL_REPO=${HF_HUB_REPO:-unset}"
 
@@ -247,12 +250,17 @@ FLASH_FLAG="False"
     echo "bits=16 bf16=True"
     echo "rl_loss_type=$RL_LOSS_TYPE advantage_scale=$ADVANTAGE_SCALE beta=$BETA"
     echo "num_generations=$NUM_GENERATIONS max_comp=$MAX_COMP temperature=$TEMPERATURE top_p=$TOP_P"
-    echo "greso=$ENABLE_GRESO luffy=$ENABLE_LUFFY ssr=$ENABLE_SSR noisy=$NOISY_ROLLOUT_PROB"
-    echo "papo_weight=$PAPO_WEIGHT t_grpo_bonus=$T_GRPO_BONUS clip_cov_ratio=$CLIP_COV_RATIO"
+    echo "greso=$ENABLE_GRESO greso_min_obs_before_skip=$GRESO_MIN_OBS_BEFORE_SKIP luffy=$ENABLE_LUFFY ssr=$ENABLE_SSR noisy=$NOISY_ROLLOUT_PROB"
+    echo "papo_weight=$PAPO_WEIGHT papo_loss_mode=$PAPO_LOSS_MODE phase_dag_partial_credit=$PHASE_DAG_PARTIAL_CREDIT t_grpo_bonus=$T_GRPO_BONUS clip_cov_ratio=$CLIP_COV_RATIO"
     echo "nframes=$NFRAMES min_phase_nframes=$MIN_PHASE_NFRAMES video_min=$VIDEO_MIN video_max=$VIDEO_MAX"
     echo "lr=$LR scheduler=$LR_SCHEDULER warmup_ratio=$WARMUP_RATIO bs=$BS gas=$GAS"
     echo "save_steps=$SAVE_STEPS eval_steps=$EVAL_STEPS"
 } > "$LOG_DIR/launch_config.txt"
+
+DL_ARGS=(--dataloader_num_workers "$DATALOADER_WORKERS")
+if [ "$DATALOADER_WORKERS" -gt 0 ] 2>/dev/null; then
+    DL_ARGS+=(--dataloader_prefetch_factor 2 --dataloader_persistent_workers True)
+fi
 
 log "=== Launching GRPO v2 RLVR Training (logging to $LOG_DIR/train.log) ==="
 "$PYTHON_BIN" -u src/train/train_grpo.py \
@@ -288,15 +296,18 @@ log "=== Launching GRPO v2 RLVR Training (logging to $LOG_DIR/train.log) ==="
     --enable_greso "$ENABLE_GRESO" \
     --greso_easy_replay_prob "$GRESO_EASY_REPLAY_PROB" \
     --greso_ema_alpha "$GRESO_EMA_ALPHA" \
+    --greso_min_obs_before_skip "$GRESO_MIN_OBS_BEFORE_SKIP" \
     --enable_luffy "$ENABLE_LUFFY" \
     --luffy_gamma "$LUFFY_GAMMA" \
     --enable_ssr "$ENABLE_SSR" \
     --noisy_rollout_prob "$NOISY_ROLLOUT_PROB" \
     --papo_weight "$PAPO_WEIGHT" \
+    --papo_loss_mode "$PAPO_LOSS_MODE" \
     --papo_mask_ratio "$PAPO_MASK_RATIO" \
     --t_grpo_bonus "$T_GRPO_BONUS" \
     --t_grpo_mu "$T_GRPO_MU" \
     --invalid_format_penalty "$INVALID_FORMAT_PENALTY" \
+    --phase_dag_partial_credit "$PHASE_DAG_PARTIAL_CREDIT" \
     --use_vllm "$USE_VLLM" \
     --num_train_epochs "$EPOCHS" \
     --per_device_train_batch_size "$BS" \
@@ -315,9 +326,7 @@ log "=== Launching GRPO v2 RLVR Training (logging to $LOG_DIR/train.log) ==="
     --gradient_checkpointing True \
     --lazy_preprocess True \
     --remove_unused_columns False \
-    --dataloader_num_workers "$DATALOADER_WORKERS" \
-    --dataloader_prefetch_factor 2 \
-    --dataloader_persistent_workers True \
+    "${DL_ARGS[@]}" \
     --logging_steps "$LOGGING_STEPS" \
     --eval_strategy steps \
     --eval_steps "$EVAL_STEPS" \
