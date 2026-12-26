@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import os
 from typing import Any
 
@@ -34,7 +33,7 @@ def load_qwen_vl_generation_model(
         )
 
     if os.environ.get("DISABLE_HF_KERNELS", "0") == "1" and "use_kernels" not in kwargs:
-        if "use_kernels" in inspect.signature(PreTrainedModel.from_pretrained).parameters:
+        if hasattr(PreTrainedModel, "set_use_kernels"):
             kwargs["use_kernels"] = False
 
     return AutoModelForImageTextToText.from_pretrained(
