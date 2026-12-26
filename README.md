@@ -1,4 +1,6 @@
-# Qwen3-VL-2B Cataract Surgery Fine-Tuning: End-to-End 4-Stage SFT & GRPO Pipeline
+# Qwen3-VL-2B Cataract Surgery Fine-Tuning: SFT & RLVR Pipeline
+
+> **Current Active Pipeline (v2.1, branch `training-optimization`):** The legacy v1 4-stage pipeline below is preserved for historical benchmark reference; its unused scripts have been archived locally. For the active native-`bf16` **Cold-Start SFT v2 + Hardened RLVR v2.1** codebase, fixes, and RTX 4090 / A100 launch commands, see **[OPTIMIZATION_GUIDE.md](OPTIMIZATION_GUIDE.md)** and **[ALGORITHM_REPORT_V2.md](ALGORITHM_REPORT_V2.md)**.
 
 [![Final GRPO Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Final%20GRPO%20Model-blue)](https://huggingface.co/shahedm2001/qwen3-vl-2b-cataract-grpo)
 [![SFT Stage 2 Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-SFT%20Stage%202%20Model-purple)](https://huggingface.co/shahedm2001/qwen3-vl-2b-cataract-sft-stage2)
@@ -216,61 +218,70 @@ with torch.no_grad():
 
 ---
 
-## 🛠️ End-to-End Training Execution Guide
+## 🛠️ Active v2.1 Training Execution Guide
+
+See [OPTIMIZATION_GUIDE.md](OPTIMIZATION_GUIDE.md) for full details and disconnect-resilient HF Hub resume instructions.
 
 ```bash
-# 1. Clone repository
+# 1. Clone & checkout active v2.1 branch
 git clone https://github.com/shahedmomenzadeh/qwen3-VL-2B-finetune.git
 cd qwen3-VL-2B-finetune
+git checkout training-optimization
+uv sync
 
-# 2. Stage 1 SFT (Full Dataset, 100 frames, 2 epochs)
-bash train_sft.sh
+# 2. Optional 8 GB local smoke test (offline hf_cache, 1 sample per task type, auto-skips flash_attn)
+bash lite_rlvr_v2_test.sh
 
-# 3. Stage 2 SFT (All Full Videos + 0.1 Clips, 64 frames, halved LR)
-STAGE2_EPOCHS=1 CLIP_FRACTION=0.1 FULL_FRACTION=1.0 \
-  MODEL_ID=shahedm2001/qwen3-vl-2b-cataract-sft \
-  BATCH_PER_DEVICE=4 GRAD_ACCUM=4 NFRAMES=64 bash train_sft.sh
+# 3. Full pipeline (Prep -> Cold-Start SFT v2 -> RLVR v2.1 -> Val/Test Eval)
+STAGE=all bash run_a100_pipeline.sh
 
-# 4. Stage 3 GRPO (Foundation RL, G=4 rollouts, micro-batched)
-GRPO_MICRO_PROMPTS=1 BATCH_PER_DEVICE=1 GRAD_ACCUM=8 bash grpo_train.sh
-
-# 5. Stage 4 GRPO (Phase Specialization & Replay, G=8 rollouts)
-bash run_stage4_pipeline.sh
+# 4. Or launch RLVR v2.1 directly from the completed SFT v2 checkpoint (RTX 4090 48 GB defaults)
+MODEL_ID="shahedm2001/qwen3-vl-2b-cataract-sft-v2" \
+DATASET_SFT_DIR="/path/to/dataset_sft" \
+DATASET_GRPO_DIR="/path/to/dataset_grpo" \
+bash train_grpo_v2.sh
 ```
 
 ---
 
-## 🔧 Technical Fixes & Stability Engineering
+## 🔧 Key v2.1 Technical Fixes & Stability Engineering
 
-* **Trainable Visual Merger Preservation (`src/trainer/grpo_trainer.py`):** Restores `non_lora_state_dict.bin` upon resume, preventing the merger from resetting to initial weights.
-* **CUDA Fragmentation Fix (`grpo_train.sh`):** Sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to avoid out-of-memory errors over long RL runs on 24GB GPUs.
-* **Zero-Variance Gradient Formulation:** Maps identical rollout rewards ($\sigma=0$) to $\hat{A}_i = 0$, guaranteeing stability during early phase exploration.
-* **Continuous Multi-Stage TensorBoard Stacking (`scripts/merge_tensorboard.py`):** Offsets Stage 2 steps by $+532$ to maintain seamless, unbroken scalar curves from Step 0 to Step 596.
+* **One-Sided PAPO Margin & Exact LoRA KL Anchor (`src/trainer/grpo_trainer.py`):** Replaced undirected `k3` PAPO divergence with a strictly one-sided bounded hinge (`PAPO_LOSS_MODE=margin`, default `PAPO_WEIGHT=0.0`), added `BETA=0.015` with CPU-snapshotted frozen non-LoRA merger weights, and lowered `LR=2e-5` to eliminate language/CJK drift and MCQ forgetting.
+* **Non-Hackable Phase Reward & Discrete LUFFY Gate (`src/train/reward_funcs.py`):** Defaulted `phase_dag_partial_credit=0.0` (removing `P02` hub edges), gated `coherence_bonus` strictly on `is_correct` and clinical keywords, added raw + decoded JSON CJK penalty (`-0.1`), and updated LUFFY/SSR to rescue any 0%-accuracy discrete MCQ/phase group.
+* **Multi-Prompt GRESO (`src/trainer/difficulty_cache.py`, `src/trainer/grpo_trainer.py`):** Supports any `batch_size >= 1` via per-row weights with `min_obs_before_skip=1`, activating pre-rollout skipping on Epoch 2.
+* **Rebalanced, Leak-Free Datasets (`data/prepare_optimized_datasets.py`):** Added `645` previously unused critic-accepted `PH_*` clips (with sibling visual descriptions for LUFFY), downsampled easy 1080p YT MCQs (`grpo_train=2,205`: 49% phase / 33% MCQ / 18% temporal), added duration-aware blind temporal baselines, and kept `Train`/`Val`/`Test` strictly disjoint.
+* **Disconnect-Resilient HF Sync (`src/hf_sync.py`):** Async checkpoint + `DifficultyCache` upload, prior `metrics.jsonl` restoration on fresh-runtime resume, and clean model-repo uploads ignoring `checkpoint-*/**` and `**/optimizer.pt`.
 
 ---
 
-## 📁 Repository Structure
+## 📁 Repository Structure (v2.1)
 
 ```
 qwen3-VL-2B-finetune/
-├── train_sft.sh              # Stage 1 & Stage 2 SFT runner → output/sft_merged
-├── grpo_train.sh             # Stage 3 Foundation GRPO (G=4 rollouts) → output/grpo_merged
-├── grpo_stage4_phase.sh      # Stage 4 Phase Specialization (G=8 rollouts, replay buffer)
-├── run_stage4_pipeline.sh    # Background pipeline launcher with watchdog monitor
-├── scripts/
-│   ├── monitor_and_sync.py   # Watchdog daemon for milestone sync & auto-merging
-│   ├── merge_tensorboard.py  # Stitches multi-stage TensorBoard event runs (+532 offset)
-│   ├── run_instrumented.sh   # Non-destructive training logger with GPU telemetry
-│   └── build_epoch_subset.py # Stratified stage-2 epoch sampler (clips + full videos)
-├── src/
-│   ├── trainer/grpo_trainer.py # Custom QwenGRPOTrainer with micro-batching & merger restore
-│   ├── train/train_grpo.py     # Main GRPO entrypoint
-│   ├── train/reward_funcs.py   # Multi-task deterministic reward functions
-│   └── merge_lora.py           # Standalone LoRA weight fuser
+├── run_a100_pipeline.sh              # Top-level orchestrator (prep -> sft -> grpo -> eval)
+├── train_sft_v2.sh                   # Native bf16 Cold-Start SFT v2 launcher
+├── train_grpo_v2.sh                  # Native bf16 Hardened RLVR v2.1 launcher (4090/A100 defaults)
+├── lite_rlvr_v2_test.sh              # Offline 8 GB laptop smoke test (1 sample per task type)
 ├── data/
-│   ├── prepare_sft.py        # Converts raw surgical video annotations to LLaVA format
-│   └── prepare_grpo.py       # Converts raw surgical video annotations to GRPO format
-└── README.md                 # Complete 4-stage documentation & benchmark report
+│   └── prepare_optimized_datasets.py # Leak-free, balanced SFT/GRPO prep + video_meta_cache builder
+├── eval/
+│   ├── evaluate_suite.py             # Standalone bf16 eval suite + duration-aware blind baselines
+│   └── blind_shortcut_audit.py       # Black-frame visual grounding / shortcut audit
+├── scripts/
+│   ├── ensure_dataset_sft.sh         # Dataset bootstrap helper (SFT)
+│   └── ensure_dataset_grpo.sh        # Dataset bootstrap helper (GRPO)
+├── src/
+│   ├── hf_sync.py                    # Disconnect-resilient HF Hub checkpoint/log sync & auto-resume
+│   ├── params.py                     # CLI dataclasses (Model, Data, Training, GRPO/RLVR v2.1)
+│   ├── merge_lora.py                 # Native bfloat16 LoRA adapter merger
+│   ├── dataset/                      # SFT & GRPO dataset/collator + video tensor augmentations
+│   ├── trainer/                      # QwenSFTTrainer, QwenGRPOTrainer (RLVR v2.1), DifficultyCache
+│   ├── train/                        # train_sft.py, train_grpo.py, hardened reward_funcs.py
+│   ├── model/                        # Model loading helpers
+│   └── serve/                        # Inference server app
+├── OPTIMIZATION_GUIDE.md             # v2.1 execution guide, GPU-hour budgets & tuning knobs
+├── ALGORITHM_REPORT_V2.md            # Mathematical & empirical report (v1 -> v2 -> v2.1)
+└── README.md                         # Project overview & historical v1 results
 ```
 
 ---

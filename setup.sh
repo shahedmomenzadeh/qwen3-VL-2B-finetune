@@ -87,6 +87,7 @@ except ImportError:
 
 log "=============================="
 log "Setup complete!"
-log "Next:  ./train.sh"
-log "Or:     bash scripts/finetune_sft_lora.sh"
+log "Next:  bash lite_rlvr_v2_test.sh       # 8 GB local smoke test"
+log "Or:    bash train_grpo_v2.sh           # RLVR v2.1 training (4090/A100)"
+log "Or:    STAGE=all bash run_a100_pipeline.sh"
 log "=============================="
