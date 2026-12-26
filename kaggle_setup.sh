@@ -34,6 +34,9 @@ log "Installing RLVR dependencies with pip into $PY (no uv, no venv) ..."
     "tqdm" \
     "scipy"
 
+# Remove optional Hub kernels package to avoid 2-GPU DDP sigstore/tuf symlink race on Kaggle
+"$PY" -m pip uninstall -y kernels >/dev/null 2>&1 || true
+
 # Fallback to transformers git main only if Qwen3VLForConditionalGeneration is unavailable
 if ! "$PY" -c "from transformers import Qwen3VLForConditionalGeneration" 2>/dev/null; then
     warn "Installed transformers lacks Qwen3VLForConditionalGeneration — installing from GitHub main..."
