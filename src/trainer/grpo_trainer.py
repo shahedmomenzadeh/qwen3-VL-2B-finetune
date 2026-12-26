@@ -555,18 +555,37 @@ class QwenGRPOTrainer(Trainer):
 
         return total if total is not None else torch.tensor(0.0, device=self.args.device)
 
+    def _zero_grad_dummy_loss(self, model, device: torch.device) -> torch.Tensor:
+        """
+        Return a zero-valued graph-attached scalar touching every trainable parameter so
+        skipped slices (GRESO / P1-9 zero-std) still run backward() under multi-GPU DDP,
+        preventing NCCL allreduce deadlocks across ranks.
+        """
+        dummy = None
+        for p in model.parameters():
+            if p.requires_grad:
+                term = (p.sum() * 0.0)
+                dummy = term if dummy is None else dummy + term
+        if dummy is None:
+            return torch.tensor(0.0, device=device)
+        return dummy
+
     def _run_slice_training(self, model, inputs, scale_div: float = 1.0) -> torch.Tensor:
         self._current_scale_div = max(float(scale_div), 1.0)
         try:
             with self.compute_loss_context_manager():
                 loss = self.compute_loss(model, inputs)
                 if loss is None:
-                    return torch.tensor(0.0, device=self.args.device)
+                    loss = torch.tensor(0.0, device=self.args.device)
                 if loss.requires_grad:
                     scaled = loss / self._current_scale_div
                     self.accelerator.backward(scaled)
                     return scaled.detach()
-                # Zero-variance / GRESO-skipped slice (P1-9 fix): zero backward!
+                # Zero-variance / GRESO-skipped slice (P1-9 fix):
+                # On single GPU skip backward completely; on multi-GPU DDP run zero-grad
+                # dummy backward so every rank participates in NCCL gradient allreduce.
+                if getattr(self.args, "world_size", 1) > 1:
+                    self.accelerator.backward(self._zero_grad_dummy_loss(model, self.args.device))
                 return loss.detach()
         finally:
             self._current_scale_div = 1.0
@@ -899,6 +918,9 @@ class QwenGRPOTrainer(Trainer):
         finally:
             unwrapped_model.config.use_cache = prev_use_cache
 
+        if getattr(self.args, "bits", 16) in (4, 8) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         prompt_len = prompt_input_ids.shape[1]
         completion_ids = generated_ids[:, prompt_len:]
         completion_texts = tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
@@ -1119,11 +1141,11 @@ class QwenGRPOTrainer(Trainer):
                         ord_fw = dict(sel_fw, pixel_values_videos=sel_pvv, video_grid_thw=sel_vthw)
                         shuf_fw = dict(sel_fw, pixel_values_videos=sel_shuf_pvv, video_grid_thw=sel_vthw)
                         lp_ord = self._forward_per_token_logps(
-                            model, generated_ids[sel_idx], full_attention_mask[sel_idx],
+                            unwrapped_model, generated_ids[sel_idx], full_attention_mask[sel_idx],
                             shift_labels[sel_idx], completion_mask[sel_idx], comp_len, ord_fw, autocast_ctx,
                         )
                         lp_shuf = self._forward_per_token_logps(
-                            model, generated_ids[sel_idx], full_attention_mask[sel_idx],
+                            unwrapped_model, generated_ids[sel_idx], full_attention_mask[sel_idx],
                             shift_labels[sel_idx], completion_mask[sel_idx], comp_len, shuf_fw, autocast_ctx,
                         )
                         denom_s = completion_mask[sel_idx].sum(dim=-1).clamp_min(1.0)
@@ -1137,12 +1159,12 @@ class QwenGRPOTrainer(Trainer):
                         t_grpo_bonus_val /= len(temp_rows)
         self._record_metric("t_grpo_bonus", t_grpo_bonus_val)
 
-        # ── Reference Policy Forward (only if beta > 0) ──────────────────────
+        # ── Reference Policy Forward (only if beta > 0; unwrapped for DDP safety) ──
         ref_per_token_logps = None
         if has_kl:
-            with torch.no_grad(), self._frozen_reference_context(model):
+            with torch.no_grad(), self._frozen_reference_context(unwrapped_model):
                 ref_per_token_logps = self._forward_per_token_logps(
-                    model, generated_ids, full_attention_mask, shift_labels,
+                    unwrapped_model, generated_ids, full_attention_mask, shift_labels,
                     completion_mask, comp_len, full_forward_kwargs, autocast_ctx,
                 )
 
@@ -1153,7 +1175,7 @@ class QwenGRPOTrainer(Trainer):
         if need_separate_old:
             with torch.no_grad():
                 cached_old_logps = self._forward_per_token_logps(
-                    model, generated_ids, full_attention_mask, shift_labels,
+                    unwrapped_model, generated_ids, full_attention_mask, shift_labels,
                     completion_mask, comp_len, full_forward_kwargs, autocast_ctx,
                 )
 
@@ -1189,7 +1211,7 @@ class QwenGRPOTrainer(Trainer):
                     papo_sel_idx = best_r
                     with torch.no_grad():
                         papo_logp_mask = self._forward_per_token_logps(
-                            model,
+                            unwrapped_model,
                             generated_ids[best_r : best_r + 1],
                             full_attention_mask[best_r : best_r + 1],
                             shift_labels[best_r : best_r + 1],
@@ -1334,6 +1356,9 @@ class QwenGRPOTrainer(Trainer):
         finally:
             unwrapped_model.config.use_cache = prev_use_cache
 
+        if getattr(self.args, "bits", 16) in (4, 8) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         prompt_len = prompt_input_ids.shape[1]
         completion_ids = generated_ids[:, prompt_len:]
         completion_texts = tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
@@ -1423,6 +1448,14 @@ class QwenGRPOTrainer(Trainer):
         )
 
         recs = self._eval_records_buf
+        if getattr(self.args, "world_size", 1) > 1:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                gathered = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, recs)
+                recs = [item for part in gathered if part for item in part]
+
         if recs:
             n = len(recs)
             metrics = dict(out.metrics)

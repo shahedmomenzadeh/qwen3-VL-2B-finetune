@@ -524,6 +524,20 @@ def build_ph_json_coldstart_sample(
             detail_bits.append(f"visible instruments include {inst_str}")
         if anat_str:
             detail_bits.append(f"visible anatomy includes {anat_str}")
+        prev_p = str(meta.get("previous_phase") or "").strip().upper()
+        next_p = str(meta.get("next_phase") or "").strip().upper()
+        ctx_b = str(meta.get("context_bucket") or "").strip().replace("_", " ")
+        if prev_p in PHASE_ID_TO_NAME and next_p in PHASE_ID_TO_NAME:
+            detail_bits.append(
+                f"transition context goes from {PHASE_ID_TO_NAME[prev_p]} ({prev_p}) "
+                f"through {pname} ({pid}) to {PHASE_ID_TO_NAME[next_p]} ({next_p})"
+            )
+        elif prev_p in PHASE_ID_TO_NAME:
+            detail_bits.append(f"following {PHASE_ID_TO_NAME[prev_p]} ({prev_p})")
+        elif next_p in PHASE_ID_TO_NAME:
+            detail_bits.append(f"preceding {PHASE_ID_TO_NAME[next_p]} ({next_p})")
+        if ctx_b and ctx_b != "unk":
+            detail_bits.append(f"clip context: {ctx_b}")
         obs = obs_prefix + ("; ".join(detail_bits) + "." if detail_bits else f"the operative view shows {pname.lower()} activity.")
 
     reas = f"These visual cues match {pid} - {pname}."
@@ -956,9 +970,12 @@ def _write_json(path: str, data: Any) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description="Build cleaned, balanced, leak-free SFT & GRPO datasets + video metadata cache.")
-    ap.add_argument("--sft-dir", type=str, required=True, help="Path to raw dataset_sft root.")
+    ap.add_argument("--sft-dir", type=str, default="", help="Path to raw dataset_sft root (optional; omit or pass --grpo-only for GRPO-only mode).")
     ap.add_argument("--grpo-dir", type=str, required=True, help="Path to raw dataset_grpo root.")
     ap.add_argument("--output-dir", type=str, default="data/optimized", help="Output directory.")
+    ap.add_argument("--grpo-only", action="store_true", help="Build only grpo_train/val/test.json from --grpo-dir without reading --sft-dir.")
+    ap.add_argument("--max-train-samples", type=int, default=0, help="Optional stratified cap on grpo_train.json (0 = full split).")
+    ap.add_argument("--max-val-samples", type=int, default=0, help="Optional stratified cap on grpo_val.json (0 = full split).")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--yt-sft-ratio", type=float, default=0.5, help="Fraction of Train YT procedures assigned exclusively to SFT.")
     ap.add_argument("--coldstart-ph-per-phase", type=int, default=20, help="Max PH_* JSON cold-start clips per phase (P01..P13) added to SFT Train.")
@@ -978,19 +995,22 @@ def main():
     ap.add_argument("--max-workers", type=int, default=8)
     args = ap.parse_args()
 
-    sft_dir = os.path.abspath(args.sft_dir)
     grpo_dir = os.path.abspath(args.grpo_dir)
     out_dir = os.path.abspath(args.output_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    if not os.path.isdir(sft_dir):
-        sys.exit(f"ERROR: --sft-dir not found: {sft_dir}")
     if not os.path.isdir(grpo_dir):
         sys.exit(f"ERROR: --grpo-dir not found: {grpo_dir}")
+
+    grpo_only = bool(args.grpo_only) or (not args.sft_dir) or (not os.path.isdir(args.sft_dir))
+    sft_dir = "" if grpo_only else os.path.abspath(args.sft_dir)
+    if grpo_only:
+        print("[prepare_opt] GRPO-only mode enabled (no dataset_sft required).")
 
     rng = random.Random(args.seed)
     stats: Dict[str, Any] = {
         "seed": args.seed,
+        "grpo_only": grpo_only,
         "duplicates_dropped": 0,
         "mcq_repaired": 0,
         "mcq_dropped_unrecoverable": 0,
@@ -1003,10 +1023,12 @@ def main():
     }
 
     # ── 1. Strictly Disjoint Train YouTube Procedure Partition (0% SFT<->GRPO MCQ Leak) ──
-    sft_train_procs = sorted(
-        d for d in os.listdir(os.path.join(sft_dir, "Train"))
-        if os.path.isdir(os.path.join(sft_dir, "Train", d)) and not d.startswith("PH_")
-    )
+    sft_train_procs: List[str] = []
+    if not grpo_only:
+        sft_train_procs = sorted(
+            d for d in os.listdir(os.path.join(sft_dir, "Train"))
+            if os.path.isdir(os.path.join(sft_dir, "Train", d)) and not d.startswith("PH_")
+        )
     grpo_train_procs = sorted(
         d for d in os.listdir(os.path.join(grpo_dir, "Train"))
         if os.path.isdir(os.path.join(grpo_dir, "Train", d)) and not d.startswith("PH_")
@@ -1014,9 +1036,13 @@ def main():
     all_yt_train_procs = sorted(set(sft_train_procs) | set(grpo_train_procs))
     shuffled_yt = list(all_yt_train_procs)
     rng.shuffle(shuffled_yt)
-    n_sft_yt = max(1, min(len(shuffled_yt) - 1, int(round(len(shuffled_yt) * args.yt_sft_ratio))))
-    sft_yt_procs = set(shuffled_yt[:n_sft_yt])
-    grpo_yt_procs = set(shuffled_yt[n_sft_yt:])
+    if len(shuffled_yt) >= 2:
+        n_sft_yt = max(1, min(len(shuffled_yt) - 1, int(round(len(shuffled_yt) * args.yt_sft_ratio))))
+        sft_yt_procs = set(shuffled_yt[:n_sft_yt])
+        grpo_yt_procs = set(shuffled_yt[n_sft_yt:])
+    else:
+        sft_yt_procs = set()
+        grpo_yt_procs = set(shuffled_yt)
     assert sft_yt_procs.isdisjoint(grpo_yt_procs)
 
     print(
@@ -1024,21 +1050,24 @@ def main():
         f"{len(grpo_yt_procs)} GRPO-only (0 overlap)"
     )
 
-    # ── 2. Build Cleaned SFT Train & Val ─────────────────────────────────────
-    sft_alloc_tr = BalancedLetterAllocator(rng)
-    sft_alloc_va = BalancedLetterAllocator(rng)
-    sft_train = _collect_sft_split(
-        sft_dir, "Train", rng, sft_alloc_tr,
-        allowed_yt_procs=sft_yt_procs,
-        convert_mcq_to_json_prob=args.sft_mcq_json_prob,
-        stats=stats,
-    )
-    sft_val = _collect_sft_split(
-        sft_dir, "Validation", rng, sft_alloc_va,
-        allowed_yt_procs=None,
-        convert_mcq_to_json_prob=args.sft_mcq_json_prob,
-        stats=stats,
-    )
+    # ── 2. Build Cleaned SFT Train & Val (skipped in GRPO-only mode) ─────────
+    sft_train: List[Dict[str, Any]] = []
+    sft_val: List[Dict[str, Any]] = []
+    if not grpo_only:
+        sft_alloc_tr = BalancedLetterAllocator(rng)
+        sft_alloc_va = BalancedLetterAllocator(rng)
+        sft_train = _collect_sft_split(
+            sft_dir, "Train", rng, sft_alloc_tr,
+            allowed_yt_procs=sft_yt_procs,
+            convert_mcq_to_json_prob=args.sft_mcq_json_prob,
+            stats=stats,
+        )
+        sft_val = _collect_sft_split(
+            sft_dir, "Validation", rng, sft_alloc_va,
+            allowed_yt_procs=None,
+            convert_mcq_to_json_prob=args.sft_mcq_json_prob,
+            stats=stats,
+        )
 
     # ── 3. Build Cleaned GRPO Train, Val, Test ───────────────────────────────
     grpo_alloc_tr = BalancedLetterAllocator(rng)
@@ -1064,12 +1093,15 @@ def main():
         take = min(args.coldstart_temporal_per_task, max(0, len(cands) // 5))
         for rec in cands[:take]:
             coldstart_temporal_ids.add(rec["id"])
-            coldstart_temporal_sft.append(_convert_grpo_temporal_to_sft_coldstart(rec))
+            if not grpo_only:
+                coldstart_temporal_sft.append(_convert_grpo_temporal_to_sft_coldstart(rec))
     grpo_tr_ph = [r for r in grpo_tr_ph if r["id"] not in coldstart_temporal_ids]
-    sft_train.extend(coldstart_temporal_sft)
+    if not grpo_only:
+        sft_train.extend(coldstart_temporal_sft)
 
     # ── 5. Add Balanced P01..P13 PH_* JSON Cold-Start to SFT Train (incl. P13 & P11) ──
-    ph_meta_train = load_ph_clip_metadata(sft_dir, "Train")
+    meta_root = grpo_dir if grpo_only else sft_dir
+    ph_meta_train = load_ph_clip_metadata(meta_root, "Train")
     by_phase_tr: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for m in ph_meta_train:
         by_phase_tr[m["phase_id"].strip().upper()].append(m)
@@ -1086,13 +1118,15 @@ def main():
         if pid == "P13" and len(items) > args.grpo_p13_add:
             n_sft_take = min(n_sft_take, len(items) - args.grpo_p13_add)
         for idx, meta in enumerate(items[:n_sft_take]):
-            tt = "timestamp_to_phase" if (idx % 2 == 1 and float(meta.get("duration_sec") or 0) >= 4.0) else "contextual_phase_recognition"
-            coldstart_ph_sft.append(
-                build_ph_json_coldstart_sample(meta, tt, rng, sample_id_prefix="cold_ph", for_grpo=False)
-            )
+            if not grpo_only:
+                tt = "timestamp_to_phase" if (idx % 2 == 1 and float(meta.get("duration_sec") or 0) >= 4.0) else "contextual_phase_recognition"
+                coldstart_ph_sft.append(
+                    build_ph_json_coldstart_sample(meta, tt, rng, sample_id_prefix="cold_ph", for_grpo=False)
+                )
             grpo_ph_meta_reserved.add(meta["_rel_path"])
 
-    sft_train.extend(coldstart_ph_sft)
+    if not grpo_only:
+        sft_train.extend(coldstart_ph_sft)
 
     # ── 6. Supplement GRPO Train P13 (Idle) & Rare P11 from Disjoint PH_* Metadata ──
     grpo_ph_added: List[Dict[str, Any]] = []
@@ -1145,7 +1179,7 @@ def main():
         }
         missing_va_ctx = [pid for pid in sorted(PHASE_ID_TO_NAME) if pid not in present_va_ctx]
         if missing_va_ctx:
-            ph_meta_val = load_ph_clip_metadata(sft_dir, "Validation")
+            ph_meta_val = load_ph_clip_metadata(meta_root, "Validation")
             by_phase_va: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for m in ph_meta_val:
                 by_phase_va[m["phase_id"].strip().upper()].append(m)
@@ -1294,9 +1328,42 @@ def main():
     sft_keys = {(r["video"], r["conversations"][0]["value"]) for r in sft_train}
     exact_dup_sft_grpo = sum(1 for r in grpo_train if (r["video"], r["conversations"][0]["value"]) in sft_keys)
 
+    def _stratified_cap(items: List[Dict[str, Any]], max_n: int, cap_rng: random.Random) -> List[Dict[str, Any]]:
+        if max_n <= 0 or len(items) <= max_n:
+            return items
+        by_qt: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in items:
+            by_qt[str(r.get("question_type", "unknown"))].append(r)
+        picked: List[Dict[str, Any]] = []
+        # Take at least 1 from each task type first, then allocate proportionally
+        qts = sorted(by_qt)
+        for qt in qts:
+            cap_rng.shuffle(by_qt[qt])
+        if max_n >= len(qts):
+            for qt in qts:
+                picked.append(by_qt[qt][0])
+            rem = max_n - len(qts)
+            if rem > 0:
+                rest = [r for qt in qts for r in by_qt[qt][1:]]
+                cap_rng.shuffle(rest)
+                picked.extend(rest[:rem])
+        else:
+            pool = list(items)
+            cap_rng.shuffle(pool)
+            picked = pool[:max_n]
+        cap_rng.shuffle(picked)
+        return picked
+
+    cap_rng = random.Random(args.seed + 2027)
+    if args.max_train_samples > 0:
+        grpo_train = _stratified_cap(grpo_train, args.max_train_samples, cap_rng)
+    if args.max_val_samples > 0:
+        grpo_val = _stratified_cap(grpo_val, args.max_val_samples, cap_rng)
+
     # ── 10. Save Outputs & Audit Report ──────────────────────────────────────
-    _write_json(os.path.join(out_dir, "sft_train.json"), sft_train)
-    _write_json(os.path.join(out_dir, "sft_val.json"), sft_val)
+    if not grpo_only:
+        _write_json(os.path.join(out_dir, "sft_train.json"), sft_train)
+        _write_json(os.path.join(out_dir, "sft_val.json"), sft_val)
     _write_json(os.path.join(out_dir, "grpo_train.json"), grpo_train)
     _write_json(os.path.join(out_dir, "grpo_val.json"), grpo_val)
     _write_json(os.path.join(out_dir, "grpo_test.json"), grpo_test)
