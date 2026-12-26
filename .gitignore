@@ -11,8 +11,9 @@ venv/
 # HuggingFace model cache
 hf_cache/
 
-# Training outputs
+# Training outputs & local legacy archive
 output/
+archive_legacy/
 
 # Generated data files (regenerate with prepare_sft.py / prepare_grpo.py / prepare_optimized_datasets.py)
 data/*.json
