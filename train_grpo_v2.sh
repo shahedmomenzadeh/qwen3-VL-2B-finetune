@@ -107,7 +107,7 @@ EPSILON_LOW="${EPSILON_LOW:-0.2}"
 EPSILON_HIGH="${EPSILON_HIGH:-0.28}"
 ADVANTAGE_SCALE="${ADVANTAGE_SCALE:-none}"      # none (Dr. GRPO) | batch | group
 NUM_PPO_EPOCHS="${NUM_PPO_EPOCHS:-1}"
-BETA="${BETA:-0.015}"
+BETA="${BETA:-0.04}"
 NUM_GENERATIONS="${NUM_GENERATIONS:-6}"
 GRPO_MICRO_PROMPTS="${GRPO_MICRO_PROMPTS:-1}"
 MAX_COMP="${MAX_COMP:-512}"
@@ -128,6 +128,7 @@ GRESO_EMA_ALPHA="${GRESO_EMA_ALPHA:-0.3}"
 GRESO_MIN_OBS_BEFORE_SKIP="${GRESO_MIN_OBS_BEFORE_SKIP:-1}"
 ENABLE_LUFFY="${ENABLE_LUFFY:-True}"
 LUFFY_GAMMA="${LUFFY_GAMMA:-0.1}"
+LUFFY_NEG_ADV_SCALE="${LUFFY_NEG_ADV_SCALE:-0.25}"
 ENABLE_SSR="${ENABLE_SSR:-True}"
 NOISY_ROLLOUT_PROB="${NOISY_ROLLOUT_PROB:-0.35}"
 PAPO_WEIGHT="${PAPO_WEIGHT:-0.0}"
@@ -299,6 +300,7 @@ log "=== Launching GRPO v2 RLVR Training (logging to $LOG_DIR/train.log) ==="
     --greso_min_obs_before_skip "$GRESO_MIN_OBS_BEFORE_SKIP" \
     --enable_luffy "$ENABLE_LUFFY" \
     --luffy_gamma "$LUFFY_GAMMA" \
+    --luffy_neg_adv_scale "$LUFFY_NEG_ADV_SCALE" \
     --enable_ssr "$ENABLE_SSR" \
     --noisy_rollout_prob "$NOISY_ROLLOUT_PROB" \
     --papo_weight "$PAPO_WEIGHT" \

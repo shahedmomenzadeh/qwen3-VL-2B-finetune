@@ -194,6 +194,7 @@ class QwenGRPOTrainer(Trainer):
         self.greso_min_obs_before_skip = max(1, int(getattr(self.args, "greso_min_obs_before_skip", 1) or 1))
         self.enable_luffy = bool(getattr(self.args, "enable_luffy", True))
         self.luffy_gamma = float(getattr(self.args, "luffy_gamma", 0.1))
+        self.luffy_neg_adv_scale = max(0.0, min(1.0, float(getattr(self.args, "luffy_neg_adv_scale", 0.25))))
         self.enable_ssr = bool(getattr(self.args, "enable_ssr", True))
         self.noisy_rollout_prob = float(getattr(self.args, "noisy_rollout_prob", 0.5))
         self.papo_weight = float(getattr(self.args, "papo_weight", 0.0))
@@ -732,11 +733,12 @@ class QwenGRPOTrainer(Trainer):
             surr2 = torch.clamp(ratio, 1.0 - eps_l, 1.0 + eps_h) * adv_exp
             on_policy_tok_loss = -torch.min(surr1, surr2)
 
-        # LUFFY off-policy policy shaping on rescued teacher/SSR traces: f(p) = p / (p + gamma)
+        # LUFFY off-policy policy shaping on rescued teacher/SSR traces:
+        # detach denominator so dL/d(log p) = -(p / (p + gamma)) * A instead of -(gamma*p/(p+gamma)^2) * A
         if luffy_row_mask.any():
             p_cur = torch.exp(torch.clamp(per_token_logps, max=0.0))
             gamma = max(1e-4, self.luffy_gamma)
-            luffy_tok_loss = -(p_cur / (p_cur + gamma)) * adv_exp.clamp_min(0.0)
+            luffy_tok_loss = -(p_cur / (p_cur.detach() + gamma)) * adv_exp.clamp_min(0.0)
             tok_loss = torch.where(luffy_row_mask.unsqueeze(-1), luffy_tok_loss, on_policy_tok_loss)
         else:
             tok_loss = on_policy_tok_loss
@@ -1077,6 +1079,14 @@ class QwenGRPOTrainer(Trainer):
         # Compute advantages (zero out any GRESO-skipped prompts)
         advantages_grouped = self._compute_advantages(rewards_grouped, std_mask, sample_ids)
         advantages_grouped = advantages_grouped * active_prompt_mask.unsqueeze(-1).to(advantages_grouped.dtype)
+        if luffy_row_mask.any() and self.luffy_neg_adv_scale < 1.0:
+            rescued_group_mask = luffy_row_mask.view(batch_size, G).any(dim=-1, keepdim=True)
+            neg_rescued_mask = rescued_group_mask & (advantages_grouped < 0.0)
+            advantages_grouped = torch.where(
+                neg_rescued_mask,
+                advantages_grouped * self.luffy_neg_adv_scale,
+                advantages_grouped,
+            )
         advantages = advantages_grouped.view(-1)
 
         # ── P1-9 Fix: Skip backward on zero-variance groups when no active signal ──
