@@ -558,14 +558,55 @@ class QwenGRPOTrainer(Trainer):
 
     def _zero_grad_dummy_loss(self, model, device: torch.device) -> torch.Tensor:
         """
-        Return a zero-valued graph-attached scalar touching every trainable parameter so
-        skipped slices (GRESO / P1-9 zero-std) still run backward() under multi-GPU DDP,
-        preventing NCCL allreduce deadlocks across ranks.
+        Return a zero-valued graph-attached fp32 scalar touching every trainable parameter
+        AFTER running a minimal 2-token text-only forward through the DDP wrapper so
+        DDP's reducer (`prepare_for_backward`) is armed on GRESO / zero-variance skipped
+        slices. This prevents NCCL allreduce deadlocks across ranks under multi-GPU DDP
+        and ensures accumulated GAS gradients are synced properly.
         """
-        dummy = None
+        model.train()
+        tok = getattr(self, "processor", None)
+        if tok is not None and hasattr(tok, "tokenizer"):
+            tok = tok.tokenizer
+        tok_id = None
+        if tok is not None:
+            for attr in ("eos_token_id", "pad_token_id"):
+                val = getattr(tok, attr, None)
+                if isinstance(val, (list, tuple)) and val:
+                    val = val[0]
+                if val is not None and int(val) >= 0:
+                    tok_id = int(val)
+                    break
+        if tok_id is None:
+            tok_id = 0
+
+        dummy_ids = torch.full((1, 2), tok_id, dtype=torch.long, device=device)
+        dummy_mask = torch.ones((1, 2), dtype=torch.long, device=device)
+
+        compute_dtype = (
+            torch.bfloat16 if getattr(self.args, "bf16", False)
+            else (torch.float16 if getattr(self.args, "fp16", False) else torch.float32)
+        )
+        use_autocast = getattr(self.args, "bf16", False) or getattr(self.args, "fp16", False)
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=compute_dtype)
+            if use_autocast and torch.cuda.is_available() and device.type == "cuda"
+            else nullcontext()
+        )
+
+        with autocast_ctx:
+            out = model(input_ids=dummy_ids, attention_mask=dummy_mask, use_cache=False)
+
+        if hasattr(out, "logits") and out.logits is not None:
+            dummy = out.logits[:, :1, :1].float().sum() * 0.0
+        elif isinstance(out, (tuple, list)) and len(out) > 0 and torch.is_tensor(out[0]):
+            dummy = out[0].reshape(-1)[0].float() * 0.0
+        else:
+            dummy = None
+
         for p in model.parameters():
             if p.requires_grad:
-                term = (p.sum() * 0.0)
+                term = p.reshape(-1)[0].float() * 0.0
                 dummy = term if dummy is None else dummy + term
         if dummy is None:
             return torch.tensor(0.0, device=device)
