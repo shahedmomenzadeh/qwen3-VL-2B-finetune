@@ -122,9 +122,9 @@ class GRPOArguments(TrainingArguments):
         metadata={"help": "Number of generations per prompt to sample for relative policy optimization."}
     )
     beta: float = field(
-        default=0.015,
+        default=0.04,
         metadata={
-            "help": "KL coefficient anchoring policy to SFT reference (default 0.015; cheap & exact in LoRA mode)."
+            "help": "KL coefficient anchoring policy to SFT reference (default 0.04; cheap & exact in LoRA mode)."
         },
     )
     rl_loss_type: str = field(
@@ -174,7 +174,14 @@ class GRPOArguments(TrainingArguments):
         metadata={"help": "Minimum observations per prompt before GRESO skips saturated prompts (1 activates skipping on epoch 2)."}
     )
     enable_luffy: bool = field(default=True, metadata={"help": "Enable LUFFY off-policy reference trace rescue on all-fail groups."})
-    luffy_gamma: float = field(default=0.1, metadata={"help": "LUFFY policy-shaping smoothing gamma: f(p)=p/(p+gamma)."})
+    luffy_gamma: float = field(
+        default=0.1,
+        metadata={"help": "LUFFY stop-grad denominator smoothing gamma: dL/d(log p) = -(p/(p+gamma))*A."}
+    )
+    luffy_neg_adv_scale: float = field(
+        default=0.25,
+        metadata={"help": "Scale factor on negative advantages of failed rollouts inside LUFFY/SSR-rescued all-fail groups to prevent net-negative syntax/language drift."}
+    )
     enable_ssr: bool = field(default=True, metadata={"help": "Enable SSR verified-trace replay cache on all-fail groups."})
     noisy_rollout_prob: float = field(
         default=0.35,
