@@ -73,7 +73,10 @@ def set_requires_grad(parameters, requires_grad):
 def configure_vision_tower(model, training_args, compute_dtype, device):
     backbone = get_qwen_vl_generation_backbone(model)
     vision_tower = backbone.visual
-    vision_tower.to(dtype=compute_dtype, device=device)
+    # Calling .to() on 4-bit/8-bit bitsandbytes quantized modules raises ValueError;
+    # device_map={"": training_args.device} already placed them on this rank's GPU.
+    if getattr(training_args, "bits", 16) not in (4, 8):
+        vision_tower.to(dtype=compute_dtype, device=device)
 
     set_requires_grad(backbone.visual.parameters(), not training_args.freeze_vision_tower)
     set_requires_grad(backbone.visual.merger.parameters(), not training_args.freeze_merger)
@@ -137,6 +140,21 @@ def train():
         training_args.disable_flash_attn2 = True
 
     local_rank = training_args.local_rank
+
+    # Auto-guard bf16 and tf32 on Turing / pre-Ampere GPUs (e.g. Kaggle Tesla T4 sm_75)
+    if torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        if training_args.bf16:
+            rank0_print("WARNING: GPU does not support bf16 (e.g., Tesla T4) — switching to fp16.")
+            training_args.bf16 = False
+            training_args.fp16 = True
+        if getattr(training_args, "tf32", False):
+            training_args.tf32 = False
+
+    # DDP + LoRA optimization: avoid unused-parameter overhead when every trainable param participates
+    if training_args.world_size > 1 and training_args.lora_enable:
+        if getattr(training_args, "ddp_find_unused_parameters", None) is None:
+            training_args.ddp_find_unused_parameters = False
+
     compute_dtype = (
         torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32)
     )
@@ -171,7 +189,8 @@ def train():
     configure_vision_tower(model, training_args, compute_dtype, training_args.device)
 
     if training_args.gradient_checkpointing:
-        if training_args.vision_lora:
+        # Multi-GPU DDP + LoRA requires use_reentrant=False to avoid autograd graph crashes
+        if training_args.vision_lora or training_args.world_size > 1:
             training_args.gradient_checkpointing_kwargs = {"use_reentrant": False}
         else:
             training_args.gradient_checkpointing_kwargs = {"use_reentrant": True}
@@ -243,6 +262,17 @@ def train():
                 if hasattr(module, "weight"):
                     module = module.to(torch.float32)
 
+    # PyTorch GradScaler (used with fp16=True) cannot unscale FP16 gradients:
+    # keep all trainable parameters in float32 master precision for fp16 QLoRA.
+    if training_args.fp16:
+        cast_count = 0
+        for p in model.parameters():
+            if p.requires_grad and p.dtype != torch.float32 and p.dtype.is_floating_point:
+                p.data = p.data.to(torch.float32)
+                cast_count += 1
+        if cast_count:
+            rank0_print(f"Cast {cast_count} trainable parameter tensors to float32 for fp16 GradScaler stability.")
+
     data_module = make_grpo_data_module(
         model_id=model_args.model_id,
         processor=processor,
@@ -251,17 +281,26 @@ def train():
 
     dc_path = os.path.join(training_args.output_dir, "difficulty_cache.json")
 
-    # Resolve resume checkpoint BEFORE creating trainer so restored difficulty_cache.json loads cleanly
+    # Resolve resume checkpoint BEFORE creating trainer so restored difficulty_cache.json loads cleanly.
+    # In DDP, only rank 0 hits HF Hub; broadcast the resolved local path after barrier.
     resume_ckpt = None
+    is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+    is_main = getattr(training_args, "process_index", 0) == 0
     if training_args.auto_resume_from_hub and training_args.hf_runs_repo:
-        resume_ckpt = maybe_resume_from_hub(
-            runs_repo=training_args.hf_runs_repo,
-            stage_name=training_args.hf_stage_name,
-            local_checkpoints_dir=training_args.output_dir,
-            token=os.environ.get("HF_TOKEN"),
-            difficulty_cache_path=dc_path,
-            run_log_dir=training_args.run_log_dir or os.path.join(training_args.output_dir, "logs"),
-        )
+        if is_main:
+            resume_ckpt = maybe_resume_from_hub(
+                runs_repo=training_args.hf_runs_repo,
+                stage_name=training_args.hf_stage_name,
+                local_checkpoints_dir=training_args.output_dir,
+                token=os.environ.get("HF_TOKEN"),
+                difficulty_cache_path=dc_path,
+                run_log_dir=training_args.run_log_dir or os.path.join(training_args.output_dir, "logs"),
+            )
+        if is_dist:
+            obj = [resume_ckpt]
+            torch.distributed.broadcast_object_list(obj, src=0)
+            resume_ckpt = obj[0]
+            torch.distributed.barrier()
     elif list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         resume_ckpt = True
 
@@ -309,14 +348,15 @@ def train():
         trainer.train()
 
     trainer.save_state()
-    trainer.save_difficulty_cache(dc_path)
+    if getattr(training_args, "process_index", 0) == 0:
+        trainer.save_difficulty_cache(dc_path)
     model.config.use_cache = True
 
     if training_args.lora_enable:
         state_dict = get_peft_state_dict(model.named_parameters(), training_args.lora_bias)
         non_lora_state_dict = get_peft_state_non_lora(model.named_parameters(), require_grad_only=True)
 
-        if local_rank == 0 or local_rank == -1:
+        if getattr(training_args, "process_index", 0) == 0:
             model.config.save_pretrained(training_args.output_dir)
             model.save_pretrained(training_args.output_dir, state_dict=state_dict)
             processor.save_pretrained(training_args.output_dir)

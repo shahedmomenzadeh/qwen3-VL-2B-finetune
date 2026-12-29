@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
-from transformers import AutoConfig, AutoModelForImageTextToText, PretrainedConfig
+from transformers import AutoConfig, AutoModelForImageTextToText, PreTrainedModel, PretrainedConfig
 
 _GENERATION_MODEL_TYPES = {
     "qwen2_vl",
@@ -30,6 +31,10 @@ def load_qwen_vl_generation_model(
         raise ValueError(
             f"Unsupported Qwen-VL generation model_type: {config.model_type}. Supported: {supported}"
         )
+
+    if os.environ.get("DISABLE_HF_KERNELS", "0") == "1" and "use_kernels" not in kwargs:
+        if hasattr(PreTrainedModel, "set_use_kernels"):
+            kwargs["use_kernels"] = False
 
     return AutoModelForImageTextToText.from_pretrained(
         model_name_or_path,
